@@ -79,12 +79,42 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+if __package__ in (None, ""):
+    # 按文件路径运行（python3 vllm/p2p/sim.py …）：注册一个空壳 vllm 包，跳过 vllm/__init__.py
+    # （它会 import torch 等整套依赖），这样在没装 vLLM / torch 的本机上也能跑。
+    import types as _types
+    _root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_root))
+    if "vllm" not in sys.modules:
+        _pkg = _types.ModuleType("vllm")
+        _pkg.__path__ = [str(_root / "vllm")]
+        sys.modules["vllm"] = _pkg
+    __package__ = "vllm.p2p"
+
 DEFAULT_MARKS = (64, 128, 256, 512, 1024, 2048)
 
 
 # --------------------------------------------------------------------------- #
 # 每层耗时表（layer_bench）
 # --------------------------------------------------------------------------- #
+# 卡型 → 架构（前段 prefill 按架构分开标定用：Turing 上 MLA 的 prefill 走纯 torch，比 Ampere 慢得多）
+GPU_ARCH = {"T4": "turing", "RTX6000": "turing", "RTX8000": "turing", "TITANRTX": "turing",
+            "A30": "ampere", "A100": "ampere", "A10": "ampere", "A40": "ampere", "A6000": "ampere",
+            "RTX3090": "ampere", "L4": "ada", "L40": "ada", "L40S": "ada", "H100": "hopper", "V100": "volta"}
+
+
+def apply_front_pf_arch(params: "Params", turing: float | None, ampere: float | None,
+                        gpus: Sequence[str]) -> "Params":
+    """前段 prefill 每层用时按架构乘系数（写进 pf_gpu_scale 的 front:卡型）。"""
+    sc = dict(params.pf_gpu_scale)
+    for g in gpus:
+        arch = GPU_ARCH.get(g)
+        v = turing if arch == "turing" else ampere if arch in ("ampere", "ada", "hopper") else None
+        if v is not None:
+            sc[f"front:{g}"] = float(v)
+    return Params(**{**params.as_dict(), "pf_gpu_scale": sc})
+
+
 def gpu_key(name: str) -> str:
     s = str(name or "").upper()
     for p in ("NVIDIA ", "TESLA ", "QUADRO ", "GEFORCE "):
@@ -114,6 +144,16 @@ class GpuPerf:
     decode: dict
     prefill: dict
     overhead: dict
+    pf_overhead: dict = field(default_factory=dict)    # prefill_overhead_ms[E][P]：一次 prefill 的固定开销
+
+    def prefill_overhead_ms(self, experts: int, n: int) -> float | None:
+        """一次 prefill（n 个 token）与层数无关的固定开销；表里没有（旧的 layer_bench）就是 None。"""
+        try:
+            tab = self._e(self.pf_overhead, experts)
+        except ValueError:
+            return None
+        ps = sorted(int(k) for k in tab)
+        return _interp(ps, [float(tab[str(k)]) for k in ps], n) if ps else None
 
     def _e(self, table: Mapping, experts: int) -> Mapping:
         cache = self.__dict__.setdefault("_ecache", {})
@@ -208,7 +248,8 @@ def load_perf(paths: Sequence[str | Path]) -> dict[str, GpuPerf]:
         return sum(nums) / len(nums) if nums else None
 
     return {g: GpuPerf(g, mean_tree([r.get("decode") for r in rs]), mean_tree([r.get("prefill") for r in rs]),
-                       mean_tree([r.get("decode_overhead_ms") for r in rs])) for g, rs in by.items()}
+                       mean_tree([r.get("decode_overhead_ms") for r in rs]),
+                       mean_tree([r.get("prefill_overhead_ms") for r in rs])) for g, rs in by.items()}
 
 
 # --------------------------------------------------------------------------- #
@@ -1317,7 +1358,12 @@ def fit(make: Callable[..., dict], real: Mapping, params: Params, hop_ms: float,
         p = Params(**{**params.as_dict(), "front_fixed_ms": c["front_fixed_ms"],
                       "back_fixed_ms": c["back_fixed_ms"]})
         doc = make(p, c["hop_ms"], **{k: c[k] for k in extra})
-        return compare(doc, real, score)[1], doc
+        s0 = compare(doc, real, score)[1]
+        multi = doc.pop("_multi", None)              # --also：其余部署一起打分（取平均）
+        if multi:
+            s0 = (s0 + sum(compare(d, r, score)[1] for d, r in multi)) / (1 + len(multi))
+            doc["_multi_docs"] = multi
+        return s0, doc
 
     best, best_doc = score_of(cur)
     log(f"  起点 {cur} → 误差分 {best:.4f}")
@@ -1650,6 +1696,10 @@ def _env(a, stages_path: str | Path, perf: Mapping | None = None) -> tuple:
                     batch_wait_role=getattr(a, "batch_wait_role", "back"))
     if getattr(a, "calib", None):
         params, net = apply_calib(json.loads(Path(a.calib).read_text(encoding="utf-8")), params, net)
+    if getattr(a, "pf_front_turing", None) is not None or getattr(a, "pf_front_ampere", None) is not None:
+        params = apply_front_pf_arch(params, a.pf_front_turing, a.pf_front_ampere, list(perf))
+    if getattr(a, "pf_fixed_front_ms", None) is not None:
+        params = Params(**{**params.as_dict(), "pf_fixed_front_ms": a.pf_fixed_front_ms})
     return stages, node_gpu, perf, net, params
 
 
@@ -1774,6 +1824,12 @@ def _common(ap, *, run: bool = True) -> None:
                     help="--pf-fixed-ms 按什么计：每步一次 / 每个 PP 段一次 / 每层一次")
     ap.add_argument("--pf-scale", type=float, default=1.0,
                     help="layer_bench 的 prefill 逐层用时乘这个数（只缩放随 token 数增长的部分；固定部分是 --pf-fixed-ms）")
+    ap.add_argument("--pf-front-turing", type=float, default=None,
+                    help="前段在 Turing 卡（T4 / RTX6000）上时，prefill 每层用时 × 这个数（fit --fit-pf-arch 标定）")
+    ap.add_argument("--pf-front-ampere", type=float, default=None,
+                    help="前段在 Ampere 卡（A30 等）上时，prefill 每层用时 × 这个数")
+    ap.add_argument("--pf-fixed-front-ms", type=float, default=None,
+                    help="前段含 prefill 的步的固定开销（默认同 --pf-fixed-ms）")
     ap.add_argument("--pp-simple", action="store_true",
                     help="多机 PP 用 v1 的算法：只算往下传的几跳，不算调度下发与结果回传")
     ap.add_argument("--lat-same", type=float, default=0.1, help="同网段单向时延 ms（没 --topo 时）")
@@ -1819,6 +1875,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     f.add_argument("--fit-pf-scale", action="store_true",
                    help="也标定 --pf-scale（prefill 随 token 数增长的那部分）。和 --fit-pf、--score ttft-all 一起用："
                         "中位数定固定部分，均值（长 prompt）定斜率")
+    f.add_argument("--fit-pf-arch", action="store_true",
+                   help="也标定前段 prefill：按架构（Turing / Ampere）各一个系数 + 前段含 prefill 的步的固定开销。"
+                        "训练集里要有前段在不同架构上的部署（用 --also 加）")
+    f.add_argument("--also", action="append", default=[], metavar="STAGES=REPLAY",
+                   help="一起拟合的其它部署（可重复）：误差分取所有部署的平均。各自用自己的 stages 与回放结果")
     f.add_argument("--fit-pp", action="store_true",
                    help="也标定 --pp-hop-ms（多机 PP 每次传输的固定开销）。同一深度的流水线下它和每步固定开销"
                         "分不开 —— 有步级记录（--steps）或不同深度的部署一起看时再开")
@@ -1947,9 +2008,46 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     stages, node_gpu, perf, net, params, steps, real, reqs_fn = _setup(a)
 
+    also = []
+    for spec in getattr(a, "also", None) or []:
+        sp, _, rp = spec.partition("=")
+        if not rp:
+            raise SystemExit(f"--also {spec!r} 要写成 STAGES=REPLAY")
+        st2, ng2, _pf2, net2, _p2 = _env(a, sp, perf)
+        real2 = json.loads(Path(rp).read_text(encoding="utf-8"))
+        also.append((st2, ng2, net2, real2, sp))
+
+    def _one(st_, ng_, net_, real_, p, hop, pp_hop_ms, agent_hop_ms, back_pp_hop_ms, label):
+        net_.hop_ms = hop
+        if back_pp_hop_ms is not None:
+            net_.back_pp_hop_ms = back_pp_hop_ms
+        if agent_hop_ms is not None:
+            net_.agent_hop_ms = agent_hop_ms
+        if pp_hop_ms is not None:
+            net_.pp_hop_ms = pp_hop_ms
+        return run_sim(st_, replay_requests(real_, st_), perf=perf, net=net_, node_gpu=ng_, params=p,
+                       per_front=a.per_front, inflight=a.inflight or global_inflight_of(real_),
+                       front_slots=a.front_slots, hold=not a.no_hold, front_pick=a.front_pick, bind=a.bind,
+                       back_slots=a.back_slots, steps=None, real=real_, label=label, a_mode=a.a_mode,
+                       task_caps=task_caps_of(real_, a.loop))
+
     def make(p: Params, hop: float, pp_hop_ms: float | None = None,
              pf_fixed_ms: float | None = None, agent_hop_ms: float | None = None,
-             back_pp_hop_ms: float | None = None, pf_scale: float | None = None) -> dict:
+             back_pp_hop_ms: float | None = None, pf_scale: float | None = None,
+             pf_front_turing: float | None = None, pf_front_ampere: float | None = None,
+             pf_fixed_front_ms: float | None = None) -> dict:
+        if pf_front_turing is not None or pf_front_ampere is not None:
+            p = apply_front_pf_arch(p, pf_front_turing, pf_front_ampere, list(perf))
+        if pf_fixed_front_ms is not None:
+            p = Params(**{**p.as_dict(), "pf_fixed_front_ms": pf_fixed_front_ms})
+        if pf_fixed_ms is not None:
+            p = Params(**{**p.as_dict(), "pf_fixed_ms": pf_fixed_ms})
+        if pf_scale is not None:
+            p = Params(**{**p.as_dict(), "pf_scale": pf_scale})
+        if also:
+            multi = [(_one(st_, ng_, net_, real_, p, hop, pp_hop_ms, agent_hop_ms, back_pp_hop_ms,
+                           f"sim fit ({Path(sp_).parent.name})"), real_)
+                     for st_, ng_, net_, real_, sp_ in also]
         net.hop_ms = hop
         if back_pp_hop_ms is not None:
             net.back_pp_hop_ms = back_pp_hop_ms
@@ -1957,16 +2055,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             net.agent_hop_ms = agent_hop_ms
         if pp_hop_ms is not None:
             net.pp_hop_ms = pp_hop_ms
-        if pf_fixed_ms is not None:
-            p = Params(**{**p.as_dict(), "pf_fixed_ms": pf_fixed_ms})
-        if pf_scale is not None:
-            p = Params(**{**p.as_dict(), "pf_scale": pf_scale})
-        return run_sim(stages, reqs_fn(), perf=perf, net=net, node_gpu=node_gpu, params=p,
-                       per_front=a.per_front, inflight=a.inflight or global_inflight_of(real),
-                       front_slots=a.front_slots,
-                       hold=not a.no_hold, front_pick=a.front_pick, bind=a.bind, back_slots=a.back_slots, steps=steps, real=real,
-                       label=a.label or f"sim {a.cmd}", a_mode=a.a_mode,
-                       task_caps=task_caps_of(real, a.loop))
+        doc = run_sim(stages, reqs_fn(), perf=perf, net=net, node_gpu=node_gpu, params=p,
+                      per_front=a.per_front, inflight=a.inflight or global_inflight_of(real),
+                      front_slots=a.front_slots,
+                      hold=not a.no_hold, front_pick=a.front_pick, bind=a.bind, back_slots=a.back_slots, steps=steps, real=real,
+                      label=a.label or f"sim {a.cmd}", a_mode=a.a_mode,
+                      task_caps=task_caps_of(real, a.loop))
+        if also:
+            doc["_multi"] = multi
+        return doc
 
     if a.cmd == "fit":
         print("标定（坐标下降）：")
@@ -1982,6 +2079,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             extra["pf_scale"] = a.pf_scale
         if a.fit_agent:
             extra["agent_hop_ms"] = a.agent_hop_ms
+        if a.fit_pf_arch:
+            extra["pf_front_turing"] = a.pf_front_turing if a.pf_front_turing is not None else 1.0
+            extra["pf_front_ampere"] = a.pf_front_ampere if a.pf_front_ampere is not None else 1.0
+            extra["pf_fixed_front_ms"] = a.pf_fixed_front_ms if a.pf_fixed_front_ms is not None else 5.0
         if a.fit_back_pp:
             extra["back_pp_hop_ms"] = a.back_pp_hop_ms if a.back_pp_hop_ms is not None else a.pp_hop_ms
         p, hop, score, doc = fit(make, real, params, a.hop_ms, rounds=a.rounds, fixed=fixed,
@@ -1992,6 +2093,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             pp += f" --pf-fixed-per {a.pf_fixed_per}"
         print(f"结果：--front-fixed-ms {p.front_fixed_ms:g} --back-fixed-ms {p.back_fixed_ms:g} "
               f"--hop-ms {hop:g}{pp}（误差分 {score:.4f}）")
+        for d_, r_ in doc.pop("_multi_docs", None) or []:
+            ln, sc = compare(d_, r_)
+            print(f"—— 一起拟合的 {d_.get('label')}：误差分 {sc:.4f}")
+            print("\n".join(ln))
     else:
         doc = make(params, a.hop_ms)
     lines, score = compare(doc, real)

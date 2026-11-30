@@ -828,3 +828,27 @@ def test_global_inflight_from_saturate():
     assert S.global_inflight_of({"run": {"saturate": {"by": "global", "caps": {"None": 4}}}}) == 4
     assert S.global_inflight_of({"run": {"saturate": {"by": "task", "caps": {"gsm8k": 2}}}}) == 0
     assert S.global_inflight_of(None) == 0
+
+
+def test_front_prefill_by_arch_and_joint_fit_scoring():
+    """前段 prefill 按架构缩放只改 front:卡型；fit 把 make 附带的其它部署一起打分（取平均）。"""
+    p = S.apply_front_pf_arch(S.Params(), 5.0, 0.5, ["A30", "RTX6000", "T4"])
+    assert p.pf_gpu_scale == {"front:A30": 0.5, "front:RTX6000": 5.0, "front:T4": 5.0}
+    assert p.scale(p.pf_gpu_scale, "back", "T4") == 1.0 and p.scale(p.pf_gpu_scale, "front", "T4") == 5.0
+
+    real = {"requests": [{"prefill_ms": 100.0, "per_token_p50_ms": 10.0, "total_ms": 1000.0, "true_task": "a",
+                          "channel": "back-a", "t_submit_s": 0, "t_done_s": 1, "n_generated": 10}],
+            "run": {}}
+    calls = []
+
+    def make(p_, hop, x=None):
+        calls.append(x)
+        x = 1.0 if x is None else x
+        doc = {"requests": [dict(real["requests"][0], prefill_ms=100.0 * (x + 0.5))], "run": {}, "sim": {}}
+        doc["_multi"] = [({"requests": [dict(real["requests"][0], prefill_ms=100.0 * (x + 0.5) ** 2)],
+                           "run": {}}, real)]
+        return doc
+
+    _, _, best, doc = S.fit(make, real, S.Params(front_fixed_ms=1.0, back_fixed_ms=1.0), 1.0, rounds=1,
+                            fixed=("front_fixed_ms", "back_fixed_ms", "hop_ms"), extra={"x": 2.0}, log=lambda s: None)
+    assert abs(doc["sim"]["fit"]["params"]["x"] - 0.5) < 0.06 and "_multi_docs" in doc   # 两个部署都在 x = 0.5 最准

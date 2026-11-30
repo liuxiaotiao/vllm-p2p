@@ -325,3 +325,27 @@ def test_theory_summary_scales_ref_by_caps(tmp_path):
     assert LB.main(["theory", "--summary", str(s), "--out", str(o)]) == 0
     perf = load_perf([o])
     assert set(perf) == {"A30", "T4"}
+
+
+def test_prefill_overhead_kept_and_resummarised(tmp_path):
+    """prefill 的截距（层数外推到 0）记成 prefill_overhead_ms；summary 子命令由带 runs 的单机结果重算。"""
+    import json
+    from vllm.p2p import layer_bench as LB
+    runs = []
+    for L in (2, 6):
+        runs.append({"layers": L, "experts": 64,
+                     "decode": {"128": {"1": 5.0 + 0.5 * L}},
+                     "prefill": {"128": 40.0 + 2.0 * L, "512": 60.0 + 6.0 * L}})
+    raw = {"gpu": "Tesla T4", "node": "N13", "runs": runs}
+    s = LB.summarise(raw, ref_experts=64)
+    assert s["prefill"]["64"] == {"128": 2.0, "512": 6.0}
+    assert s["prefill_overhead_ms"]["64"] == {"128": 40.0, "512": 60.0}
+    old = {k: v for k, v in s.items() if k != "prefill_overhead_ms"}           # 旧版写出的单机结果
+    f = tmp_path / "N13.json"
+    f.write_text(json.dumps(old))
+    out = tmp_path / "summary_by_gpu.json"
+    assert LB.main(["summary", "--results", str(f), "--out", str(out)]) == 0
+    agg = json.loads(out.read_text())
+    assert agg["T4"]["prefill_overhead_ms"]["64"]["512"] == 60.0
+    th = LB.theory_summary({"A30": {**agg["T4"], "gpu": "A30"}, "T4": agg["T4"]}, {"A30": 2, "T4": 1}, "A30")
+    assert th["T4"]["prefill_overhead_ms"]["64"]["128"] == 80.0                # 也按算力比换算

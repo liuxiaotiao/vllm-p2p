@@ -279,7 +279,7 @@ def summarise(raw: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
     by_e: dict[int, list] = {}
     for r in raw["runs"]:
         by_e.setdefault(int(r["experts"]), []).append(r)
-    decode, prefill, overhead, memory = {}, {}, {}, {}
+    decode, prefill, overhead, memory, pf_overhead = {}, {}, {}, {}, {}
     for e, runs in sorted(by_e.items(), reverse=True):
         mem = summarise_memory(runs)
         if mem:
@@ -298,14 +298,19 @@ def summarise(raw: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
                     decode[str(e)].setdefault(str(c), {})[str(b)] = round(sl, 4)
                     overhead[str(e)].setdefault(str(c), {})[str(b)] = round(ic, 3)
         ps = sorted({int(p) for r in runs for p in r["prefill"]})
-        prefill[str(e)] = {}
+        prefill[str(e)], pf_overhead[str(e)] = {}, {}
         for p in ps:
             pts = {int(r["layers"]): r["prefill"][str(p)] for r in runs if str(p) in r["prefill"]}
             if len(pts) >= 2:
-                prefill[str(e)][str(p)] = round(fit_per_layer(pts)[0], 4)
+                sl, ic = fit_per_layer(pts)
+                prefill[str(e)][str(p)] = round(sl, 4)
+                # 截距 = 层数外推到 0 时一次 prefill 请求的耗时：词嵌入 / lm_head / 采样 / 调度与请求进出
+                # 引擎的固定开销（与层数无关）。decode 早就记了它（decode_overhead_ms），prefill 以前丢掉了
+                pf_overhead[str(e)][str(p)] = round(ic, 3)
     ref = ref_ms(decode, ref_experts=ref_experts, ref_batch=ref_batch, ref_context=ref_context)
     out = {k: v for k, v in raw.items() if k != "runs"}
-    out.update(decode=decode, prefill=prefill, decode_overhead_ms=overhead, memory=memory,
+    out.update(decode=decode, prefill=prefill, decode_overhead_ms=overhead, prefill_overhead_ms=pf_overhead,
+               memory=memory,
                runs=raw["runs"],
                summary={"ms_per_layer": ref, "ref_experts": ref_experts, "ref_batch": ref_batch,
                         "ref_context": ref_context,
@@ -366,6 +371,7 @@ def aggregate(results: Sequence[Mapping], *, ref_experts: int | None = None, ref
             "decode": _nested_mean([r.get("decode") for r in rs]),
             "prefill": _nested_mean([r.get("prefill") for r in rs]),
             "decode_overhead_ms": _nested_mean([r.get("decode_overhead_ms") for r in rs]),
+            "prefill_overhead_ms": _nested_mean([r.get("prefill_overhead_ms") for r in rs]),
             "memory": _nested_mean([r.get("memory") for r in rs]),
         }
     return out
@@ -867,11 +873,50 @@ def theory_summary(agg: Mapping, caps: Mapping[str, float], ref: str) -> dict:
                       decode=_scale_tree(base.get("decode") or {}, k),
                       prefill=_scale_tree(base.get("prefill") or {}, k),
                       decode_overhead_ms=_scale_tree(base.get("decode_overhead_ms"), k),
+                      prefill_overhead_ms=_scale_tree(base.get("prefill_overhead_ms"), k),
                       ms_per_layer=(round(base["ms_per_layer"] * k, 4)
                                     if base.get("ms_per_layer") is not None else None),
                       ms_per_layer_measured=v.get("ms_per_layer"),
                       theory={"ref": ref, "cap": caps[g], "cap_ref": caps[ref], "scale": round(k, 4)})
     return out
+
+
+def resummarise(res: Mapping) -> dict:
+    """一台的结果 JSON（带 runs）→ 用当前的 summarise 重算（新增的 prefill_overhead_ms 等字段补上）。"""
+    if not res.get("runs"):
+        return dict(res)
+    sm = res.get("summary") or {}
+    raw = {k: v for k, v in res.items() if k not in ("decode", "prefill", "decode_overhead_ms",
+                                                    "prefill_overhead_ms", "memory", "summary")}
+    return summarise(raw, ref_experts=int(sm.get("ref_experts") or 128), ref_batch=int(sm.get("ref_batch") or 1),
+                     ref_context=sm.get("ref_context") or "mean")
+
+
+def cmd_summary(a) -> int:
+    results, skipped = [], []
+    for f in a.results:
+        d = json.loads(Path(f).read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or "runs" not in d:
+            skipped.append(f)
+            continue
+        new = resummarise(d)
+        if a.in_place:
+            Path(f).write_text(json.dumps(new, ensure_ascii=False, indent=1), encoding="utf-8")
+        results.append(new)
+    for f in skipped:
+        print(f"  跳过 {f}：不是带 runs 的单机结果", file=sys.stderr)
+    if not results:
+        print("✗ 没有可用的单机结果", file=sys.stderr)
+        return 2
+    agg = aggregate(results)
+    Path(a.out).write_text(json.dumps(agg, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{len(results)} 台 → {a.out}")
+    for g, v in sorted(agg.items()):
+        po = v.get("prefill_overhead_ms") or {}
+        e = max(po, key=int) if po else None
+        row = "  ".join(f"P={p}:{x:.1f}" for p, x in sorted((po.get(e) or {}).items(), key=lambda t: int(t[0])))
+        print(f"  {g:<8} prefill 固定开销（E={e}，ms）{row}")
+    return 0
 
 
 def cmd_theory(a) -> int:
@@ -997,6 +1042,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 前段（前 L₀ 层、全专家）的实测：vllm/p2p/front_bench.py
     fb = _front_bench()
+    sm = sub.add_parser("summary", help="由每台的结果 JSON（带 runs）重算并写 summary_by_gpu.json（不重测）")
+    sm.add_argument("--results", nargs="+", required=True, help="<out-dir>/N*.json")
+    sm.add_argument("--out", required=True)
+    sm.add_argument("--in-place", action="store_true", help="也把重算后的字段写回每台的 JSON")
     th = sub.add_parser("theory", help="实测表 → 按理论算力比例的同格式表（给 sim 做「理论算力」对照）")
     th.add_argument("--summary", required=True, help="cluster 写的 summary_by_gpu.json")
     th.add_argument("--ref", default="A30", help="基准卡：只用它的实测绝对值，其余卡按算力比例换算")
@@ -1012,7 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
     fb.add_occ_args(sub.add_parser("front-occ", help="控制机：真实运行里前段 / 后段的占用率（front_bench occ）"))
 
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "cluster": cmd_cluster, "topo": cmd_topo, "theory": cmd_theory,
+    return {"run": cmd_run, "cluster": cmd_cluster, "topo": cmd_topo, "theory": cmd_theory, "summary": cmd_summary,
             "front": fb.cmd_run,
             "front-cluster": fb.cmd_cluster, "front-occ": fb.cmd_occ}[a.cmd](a)
 
