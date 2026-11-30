@@ -693,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-num-seqs", type=int, default=None,
                     help="每条通道同时调度的请求数上限（vLLM 默认 256）。显存压得很紧的末级"
                          "（N05/N07/N08/N13）在采样器预热（按这个数造假请求）时可能 OOM，降到 128 能省出几百 MB")
+    ap.add_argument("--max-num-batched-tokens", type=int, default=None,
+                    help="每步最多多少 token（分段系统部署时用 2048；整条流水线对照时给同样的值）")
     ap.add_argument("--max-num-seqs-channel", action="append", default=[], metavar="通道=N",
                     help="逐通道覆盖 --max-num-seqs，可重复，如 --max-num-seqs-channel no_robots-0=32"
                          "（只有显存紧的那条通道要压小；压小的通道在闭环里会在 vLLM 里排队）")
@@ -848,7 +850,9 @@ def main(argv: list[str] | None = None) -> int:
                                   gpu_mem_node=gmn,
                                   attention_backend=args.attention_backend or None,
                                   prefix_caching=args.prefix_caching,
-                                  max_num_seqs=mns.get(ch.name, args.max_num_seqs))
+                                  max_num_seqs=mns.get(ch.name, args.max_num_seqs),
+                                  extra=(["--max-num-batched-tokens", str(args.max_num_batched_tokens)]
+                                         if args.max_num_batched_tokens else []))
             if args.step_trace:
                 # 步级记录（vllm/p2p/steptrace.py）：EngineCore 在 node_rank 0 上，写 <目录>/<通道>.jsonl
                 path = f"{args.step_trace.rstrip('/')}/{ch.name}.jsonl"

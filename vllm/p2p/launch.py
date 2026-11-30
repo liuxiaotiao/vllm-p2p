@@ -8,6 +8,7 @@
     python3 vllm/p2p/launch.py errors gsm8k-0          # 各级日志里的错误行（找根因用）
     python3 vllm/p2p/launch.py stop   gsm8k-0          # 停掉（按进程组，连子进程一起）
     python3 vllm/p2p/launch.py gpu    gsm8k-0          # 各级卡上的显存与占用进程
+    python3 vllm/p2p/launch.py smoke  gsm8k-0          # 发两条短 prompt，看输出像不像话（满屏 "!" = 权重坏 / NaN）
     python3 vllm/p2p/launch.py status all              # 所有通道
 
     # A4 的识别服务（前 L₀ 层 + LR）：起在一台前段节点上（它本地有层 1..L₀ 的全专家权重）
@@ -420,6 +421,52 @@ def cmd_ident(action: str, node: str, a, chans: list[dict], cj: dict, env: dict)
     return 0
 
 
+SMOKE_PROMPTS = (
+    "The capital of France is",
+    "Question: Tom has 3 apples and buys 5 more. How many apples does he have now?\nAnswer:",
+)
+
+
+def degenerate(text: str, token_ids: list | None = None) -> str | None:
+    """输出是不是坏的：空、全是同一个字符（如 "!!!!"）、或 ≥ 80% 是同一个 token。坏的返回原因。"""
+    t = (text or "").strip()
+    if not t:
+        return "输出为空"
+    if len(t) >= 4 and len(set(t)) == 1:
+        return f"全是同一个字符 {t[0]!r}"
+    if token_ids and len(token_ids) >= 8:
+        top = max(token_ids.count(x) for x in set(token_ids))
+        if top >= 0.8 * len(token_ids):
+            return f"{top}/{len(token_ids)} 个 token 相同"
+    return None
+
+
+def cmd_smoke(c: dict, max_tokens: int = 24, timeout: float = 120) -> int:
+    """发两条短 prompt（贪心、不带模板），看输出像不像话。坏的权重 / NaN 常常起得来服务、只是满屏 "!"。"""
+    rc = 0
+    for prompt in SMOKE_PROMPTS:
+        body = json.dumps({"model": c["name"], "prompt": prompt, "max_tokens": max_tokens,
+                           "temperature": 0, "logprobs": 1}).encode()
+        req = urllib.request.Request(f"{c['api']}/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                out = json.loads(r.read())
+        except Exception as e:                                   # noqa: BLE001
+            print(f"  ✗ 请求失败：{e}")
+            rc = 1
+            continue
+        ch = (out.get("choices") or [{}])[0]
+        text = ch.get("text") or ""
+        lp = (ch.get("logprobs") or {}).get("token_logprobs") or []
+        toks = (ch.get("logprobs") or {}).get("tokens") or []
+        nan = sum(1 for x in lp if x is None or x != x)
+        why = degenerate(text, toks) or (f"{nan} 个 logprob 是 NaN" if nan else None)
+        print(f"  {'✗' if why else '✓'} {prompt[:40]!r} → {text[:120]!r}" + (f"   ← {why}" if why else ""))
+        rc |= 1 if why else 0
+    return rc
+
+
 def cmd_stop(c: dict, user: str) -> int:
     for st in c["commands"]:
         _ssh(st["host"], user, remote_stop(c["name"]), timeout=90)
@@ -443,7 +490,7 @@ def cmd_gpu(c: dict, user: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=("start", "status", "logs", "errors", "stop", "gpu",
+    ap.add_argument("action", choices=("start", "status", "logs", "errors", "stop", "gpu", "smoke",
                                        "ident-start", "ident-status", "ident-logs", "ident-stop"))
     ap.add_argument("channel", help="通道名（如 gsm8k-0），或 all；ident-* 时是节点 id（如 N01）")
     ap.add_argument("--channels", default=DEFAULT_CHANNELS, help="layout.py 生成的 channels.json")
@@ -485,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
             rc |= cmd_errors(c, a.user, a.n)
         elif a.action == "gpu":
             rc |= cmd_gpu(c, a.user)
+        elif a.action == "smoke":
+            print(f"== 试跑 {c['name']}（{c['api']}）")
+            rc |= cmd_smoke(c)
         else:
             print(f"== 停止 {c['name']}")
             rc |= cmd_stop(c, a.user)
