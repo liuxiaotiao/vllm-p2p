@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import statistics as st
@@ -68,6 +69,24 @@ def cal_lookup(part: Mapping, gpu: str, default=None):
         return {k: sum(v[k] for v in same) / len(same) for k in same[0]}
     return sum(same) / len(same)
 
+def bench_ms(table: Mapping, n: float) -> float:
+    """front_bench 量的单条 prefill（{长度: ms}）按长度插值，两端外推，不小于 0.5 ms。"""
+    pts = sorted((int(k), float(v)) for k, v in table.items())
+    xs, ys = [a for a, _ in pts], [b for _, b in pts]
+    if len(xs) == 1:
+        return ys[0]
+    i = 1 if n <= xs[0] else min(bisect.bisect_left(xs, n), len(xs) - 1)
+    return max(0.5, ys[i - 1] + (n - xs[i - 1]) * (ys[i] - ys[i - 1]) / (xs[i] - xs[i - 1]))
+
+
+def front_pad_ms(table: Mapping, v: Mapping, n: float) -> float:
+    """部署时前段 prefill：prompt ≥ pad_from 个 token 时，按「补到 pad_to 个 token」的单条 prefill 算
+    （Turing 上实测是这样：几十到几百 token 都差不多，长了才随长度涨）；更短的按单条 × small_scale。"""
+    if n >= float(v["pad_from"]):
+        return float(v.get("scale", 1.0)) * bench_ms(table, max(n, float(v["pad_to"])))
+    return float(v["small_scale"]) * bench_ms(table, n)
+
+
 def link_class(ip_a: str, ip_b: str) -> str:
     """两台机器之间是哪一类链路：同一个 /24 网段 = "intra"，否则 "网段a-网段b"（小的在前）。"""
     na, nb = ip_a.rsplit(".", 1)[0], ip_b.rsplit(".", 1)[0]
@@ -76,7 +95,7 @@ def link_class(ip_a: str, ip_b: str) -> str:
     return "-".join(sorted((na, nb)))
 
 
-__all__ = ["Stage", "Engine", "PerfLookup", "cal_lookup", "link_class", "engines_from_stages", "simulate", "main"]
+__all__ = ["Stage", "Engine", "PerfLookup", "cal_lookup", "link_class", "bench_ms", "front_pad_ms", "engines_from_stages", "simulate", "main"]
 
 
 # --------------------------------------------------------------------------- #
@@ -275,6 +294,11 @@ class Model:
 
     def step_prefill(self, e: Engine, n: int) -> float:
         cal = self.cal or {}
+        if e.role == "front" and cal.get("front_pad") and e.stages[0].gpu in (cal.get("front_bench_ms") or {}):
+            g = e.stages[0].gpu
+            v = cal_lookup(cal["front_pad"], g)
+            if v:
+                return front_pad_ms(cal["front_bench_ms"][g], v, n) + self.pp_hops(e, n * self.hidden_bytes)
         if e.role == "front" and cal.get("front_prefill"):
             v = cal_lookup(cal["front_prefill"], e.stages[0].gpu)
             if v:

@@ -87,3 +87,20 @@ def test_numsim_uses_pp_links_and_front_gap():
     q1 = m.request(back, front, 100, 2, 1)
     hops = m.hop("F", "A", m.hidden_bytes) + m.hop("B", "F", 8)          # 前段 → 首级，末级 → 前段
     assert abs((q1["tpot_mid"] - q0["tpot_mid"]) - (7.0 - hops)) < 1e-9
+
+
+def test_front_pad_fit_and_use():
+    tab = {"128": 40.0, "256": 73.5, "512": 148.7, "1024": 311.8}
+    v = {"pad_from": 64, "pad_to": 600, "small_scale": 2.0}
+    assert abs(N.front_pad_ms(tab, v, 100) - N.bench_ms(tab, 600)) < 1e-9          # 补到 600
+    assert abs(N.front_pad_ms(tab, v, 1024) - 311.8) < 1e-9                        # 长的照实际长度
+    assert abs(N.front_pad_ms(tab, v, 40) - 2.0 * N.bench_ms(tab, 40)) < 1e-9
+    rows = [{"n": n, "y": N.front_pad_ms(tab, v, n)} for n in (20, 30, 40, 70, 100, 150, 250, 400, 800, 1024)]
+    got = C.fit_front_pad(rows, tab)
+    assert got["pad_to"] == 600 and abs(got["small_scale"] - 2.0) < 1e-9 and 40 < got["pad_from"] <= 70
+    m = _model()
+    eng = N.engines_from_stages(STAGES, GPU)
+    m.cal = {"front_pad": {"A30": v}, "front_bench_ms": {"A30": tab}}
+    assert abs(m.step_prefill(eng["front-F"], 100) - N.bench_ms(tab, 600)) < 1e-9
+    m.cal = {"front_pad": {"A30": v}, "front_bench_ms": {"T4": tab}}               # 这张卡没量过 → 不用补齐
+    assert abs(m.step_prefill(eng["front-F"], 100) - _model().step_prefill(eng["front-F"], 100)) < 1e-9

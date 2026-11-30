@@ -15,7 +15,11 @@ decode 挤在同一步里，后段是多机 PP、收的是前段交来的 hidden
   （/24）分类：同网段 "intra"，跨网段 "192.168.1-192.168.2" 这样一对一类 —— PP 走 NCCL，跨网段每跳贵好几 ms，
   而且不同网段对差得很多，Net 的「同 / 跨网段两档」估不出来。标出来的 h_k 也用在后段 prefill 的 PP 跳上；
 * 后段 prefill：引擎内 − PP 各跳（h_k + 按带宽传输）= Σ_g a_g × 查表 + s × 级数；
-* 前后段之间：每 token 实测 − 前段引擎 − 后段引擎（两段之间的消息、代理、网关），按前段卡型取中位。
+* 前后段之间：每 token 实测 − 前段引擎 − 后段引擎（两段之间的消息、代理、网关），按前段卡型取中位；
+* 给了 --front-bench（layer_bench.py front-cluster 的结果）时，前段 prefill 改用按卡型实测的单条 prefill：
+  prompt ≥ pad_from 个 token 按「补到 pad_to 个 token」算，更短的 × small_scale。Turing 前段部署时就是这样
+  （T4 上 60～300 token 都要 ~180 ms，约等于单条 600 token），这几个参数换卡型也成立（按架构借），
+  于是没有训练数据的 RTX6000 前段也能用它自己实测的表。
 
 训练集里没有的卡型，按架构（Turing / Ampere …）借同架构卡型的系数；都没有就不校正。没见过的网段对用已知
 跨网段各类的均值。最小二乘，系数不许为负。
@@ -26,7 +30,7 @@ decode 挤在同一步里，后段是多机 PP、收的是前段交来的 hidden
         --case $VP/p2p_channels_glm47_vllm_1f/stages.json='results/glm47_theory_1f_lr_r[0-9]*.json' \\
         --case $VP/p2p_channels_glm47_vllm_ff/stages.json='results/glm47_ff_lr_r[0-9]*.json' \\
         --layer-bench results/layer_bench_glm47/summary_by_gpu.json --hosts $PF/task/hosts.txt \\
-        --out results/serve_cal_glm47.json
+        --front-bench results/front_bench_glm47/N*.json --out results/serve_cal_glm47.json
 """
 
 from __future__ import annotations
@@ -51,9 +55,9 @@ if __package__ in (None, ""):
 
 from vllm.p2p import numsim as N  # noqa: E402
 from vllm.p2p.numsim import cal_lookup as lookup  # noqa: E402
-from vllm.p2p.sim import Net, load_perf  # noqa: E402
+from vllm.p2p.sim import Net, gpu_key, load_perf  # noqa: E402
 
-__all__ = ["nnls", "collect_rows", "fit_cal", "lookup", "main"]
+__all__ = ["nnls", "collect_rows", "fit_cal", "fit_front_pad", "load_front_bench", "lookup", "main"]
 
 
 # --------------------------------------------------------------------------- #
@@ -130,7 +134,8 @@ def collect_rows(stages: Mapping, results: Sequence[Mapping], model: N.Model, no
             fe = next((f for f in fronts if f.name == (r.get("front_engine") or en.get("front"))), fronts[0] if fronts else None)
             if fe is not None and en.get("front_prefill_engine_ms") is not None:
                 g = fe.stages[0].gpu
-                out["front_pf"].append({"gpu": g, "x": model.step_prefill_table(fe, n_p), "y": float(en["front_prefill_engine_ms"])})
+                out["front_pf"].append({"gpu": g, "n": n_p, "x": model.step_prefill_table(fe, n_p),
+                                        "y": float(en["front_prefill_engine_ms"])})
             per_gpu_pf, per_gpu_dec = {}, {}
             ctx = n_p + max(1, int(r.get("n_generated") or 1)) / 2
             for s in e.stages:
@@ -160,7 +165,44 @@ def _link_value(links: Mapping[str, float], k: str) -> float:
     return sum(cross) / len(cross) if cross else links.get("intra", 0.0)
 
 
-def fit_cal(rows: Mapping) -> dict:
+def load_front_bench(paths: Sequence[str]) -> dict[str, dict[str, float]]:
+    """front_bench（layer_bench.py front-cluster）每台的 JSON → {卡型: {prefill 长度: 单条 prefill 那一步 ms}}。"""
+    out: dict[str, dict[str, float]] = {}
+    for p in paths:
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        pf = (d.get("fixed") or {}).get("prefill") or {}
+        tab = {str(k): float(v["step_ms"]) for k, v in pf.items() if v.get("step_ms") is not None}
+        if not tab:
+            main = ((d.get("engines") or {}).get("main") or {}).get("prefill") or {}
+            tab = {str(k): float(v["svc"]["mean"]) for k, v in main.items() if (v.get("svc") or {}).get("mean")}
+        if tab:
+            out.setdefault(gpu_key(d.get("gpu", "")), tab)
+    return out
+
+
+def fit_front_pad(rs: Sequence[Mapping], table: Mapping[str, float]) -> dict:
+    """前段 prefill（某卡型）：≥ pad_from 个 token 的按「补到 pad_to」的单条 prefill，更短的 × small_scale。
+    网格搜 pad_from、pad_to，小的那段倍数取中位，按绝对误差和选最好的。"""
+    best = None
+    for p0 in range(16, 260, 8):
+        small = [r for r in rs if r["n"] < p0]
+        k = st.median(r["y"] / N.bench_ms(table, r["n"]) for r in small) if small else 1.0
+        for pp in range(0, 1601, 10):
+            v = {"pad_from": p0, "pad_to": pp, "small_scale": k}
+            err = sum(abs(r["y"] - N.front_pad_ms(table, v, r["n"])) for r in rs)
+            if best is None or err < best[0] - 1e-9:
+                best = (err, v)
+    v = best[1]
+    pred = [N.front_pad_ms(table, v, r["n"]) for r in rs]
+    ys = [r["y"] for r in rs]
+    my = sum(ys) / len(ys)
+    r2 = 1 - sum((a - b) ** 2 for a, b in zip(ys, pred)) / (sum((a - my) ** 2 for a in ys) or 1e-12)
+    return {"pad_from": v["pad_from"], "pad_to": v["pad_to"], "small_scale": round(v["small_scale"], 3),
+            "_fit": {"n": len(rs), "r2": round(r2, 3), "real_ms_p50": round(st.median(ys), 2),
+                     "pred_ms_p50": round(st.median(pred), 2)}}
+
+
+def fit_cal(rows: Mapping, front_bench: Mapping[str, Mapping] | None = None) -> dict:
     cal: dict = {"front_prefill": {}, "back_prefill": {}, "back_decode": {}, "pp_link_ms": {},
                  "front_gap_ms": {}, "fit": {}}
     # 前段 prefill：每种卡各自 y = a·x + c
@@ -175,6 +217,15 @@ def fit_cal(rows: Mapping) -> dict:
         cal["fit"][f"front_prefill:{g}"] = {"n": len(rs), "r2": round(_r2(X, y, [a, c]), 3),
                                             "table_ms_p50": round(st.median(r["x"] for r in rs), 2),
                                             "real_ms_p50": round(st.median(y), 2)}
+    # 有 front_bench 时：前段 prefill 换成「补齐长度」的单条 prefill（按卡型；没训练数据的卡型按架构借）
+    if front_bench:
+        cal["front_bench_ms"] = {g: dict(t) for g, t in front_bench.items()}
+        cal["front_pad"] = {}
+        for g, rs in by.items():
+            if g in front_bench:
+                v = fit_front_pad(rs, front_bench[g])
+                cal["fit"][f"front_pad:{g}"] = v.pop("_fit")
+                cal["front_pad"][g] = v
     # 后段每 token：Σ_g 倍数 × 该卡型查表 + Σ_链路类 每跳用时 × 跳数（PP 跳按两台所在网段分类）
     rs = rows["back_dec"]
     if rs:
@@ -219,6 +270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     f.add_argument("--hosts", default=None)
     f.add_argument("--topo", default=None)
     f.add_argument("--node-gpu", action="append", default=[])
+    f.add_argument("--front-bench", nargs="+", default=None, metavar="N*.json",
+                   help="layer_bench.py front-cluster 每台的结果：前段 prefill 用按卡型实测的单条 prefill + 补齐长度")
     f.add_argument("--out", required=True)
     a = ap.parse_args(argv)
 
@@ -245,7 +298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             rows[k] += got[k]
         print(f"{Path(sp).parent.name}：{len(files)} 轮，前段 prefill {len(got['front_pf'])} 条、"
               f"后段 prefill {len(got['back_pf'])} 条、后段每 token {len(got['back_dec'])} 条")
-    cal = fit_cal(rows)
+    fbench = load_front_bench(a.front_bench) if a.front_bench else None
+    cal = fit_cal(rows, fbench)
     cal["layer_bench"] = list(map(str, a.layer_bench))
     cal["cases"] = list(a.case)
     Path(a.out).write_text(json.dumps(cal, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -254,6 +308,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         ft = cal["fit"][f"front_prefill:{g}"]
         print(f"  {g:<8} × {v['scale']:.2f} + {v['fixed_ms']:.1f} ms   （{ft['n']} 条，R² {ft['r2']}，"
               f"查表中位 {ft['table_ms_p50']} → 实测中位 {ft['real_ms_p50']} ms）")
+    for g, v in (cal.get("front_pad") or {}).items():
+        ft = cal["fit"][f"front_pad:{g}"]
+        print(f"  {g:<8} 补齐：≥ {v['pad_from']} token 按 {v['pad_to']} token 的单条 prefill，更短 × {v['small_scale']:.2f}"
+              f"   （R² {ft['r2']}，实测中位 {ft['real_ms_p50']} → 模型 {ft['pred_ms_p50']} ms）")
+    if cal.get("front_bench_ms"):
+        print("  front_bench 卡型：" + "，".join(cal["front_bench_ms"]) + "（没标定的卡型按架构借补齐参数）")
     v = cal.get("back_decode") or {}
     if v:
         sc = "，".join(f"{g} × {x:.2f}" for g, x in v["scale"].items())
