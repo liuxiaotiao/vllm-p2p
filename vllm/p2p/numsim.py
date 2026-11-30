@@ -50,10 +50,33 @@ if __package__ in (None, ""):
         sys.modules["vllm"] = _pkg
     __package__ = "vllm.p2p"
 
-from vllm.p2p.sim import (GpuPerf, Net, _overrides, gpu_key, load_hosts, load_perf,  # noqa: E402
+from vllm.p2p.sim import (GPU_ARCH, GpuPerf, Net, _overrides, gpu_key, load_hosts, load_perf,  # noqa: E402
                           load_topo, saturate_window)
 
-__all__ = ["Stage", "Engine", "PerfLookup", "engines_from_stages", "simulate", "main"]
+
+def cal_lookup(part: Mapping, gpu: str, default=None):
+    """部署校正（servecal.py）里按卡型取系数；没有就借同架构卡型的（取均值）；再没有返回 default。"""
+    if not part:
+        return default
+    if gpu in part:
+        return part[gpu]
+    arch = GPU_ARCH.get(gpu)
+    same = [v for g, v in part.items() if arch and GPU_ARCH.get(g) == arch]
+    if not same:
+        return default
+    if isinstance(same[0], Mapping):
+        return {k: sum(v[k] for v in same) / len(same) for k in same[0]}
+    return sum(same) / len(same)
+
+def link_class(ip_a: str, ip_b: str) -> str:
+    """两台机器之间是哪一类链路：同一个 /24 网段 = "intra"，否则 "网段a-网段b"（小的在前）。"""
+    na, nb = ip_a.rsplit(".", 1)[0], ip_b.rsplit(".", 1)[0]
+    if not ip_a or not ip_b or na == nb:
+        return "intra"
+    return "-".join(sorted((na, nb)))
+
+
+__all__ = ["Stage", "Engine", "PerfLookup", "cal_lookup", "link_class", "engines_from_stages", "simulate", "main"]
 
 
 # --------------------------------------------------------------------------- #
@@ -194,6 +217,7 @@ class Model:
     use_overhead: bool = True            # 加 layer_bench 的每步固定开销
     use_pf_overhead: bool = True         # prefill 用 layer_bench 测的 prefill 固定开销（新表才有）
     pf_overhead_per: str = "stage"       # stage = PP 每一级各一次；engine = 每个引擎一次
+    cal: dict | None = None              # 部署校正（servecal.py fit 写的 JSON）；None = 只用表
     ctx_step: int = 16                   # 对上下文积分的步长（TPOT 对上下文分段线性，步长小就几乎精确）
 
     def stage_decode(self, s: Stage, ctx: float, b: int) -> float:
@@ -207,20 +231,59 @@ class Model:
             return 0.0
         return self.net.one_way(a, b) + self.net.xfer(a, b, nbytes) + self.hop_ms
 
+    def pp_link_ms(self, a: str, b: str) -> float | None:
+        """部署校正里 PP 一跳（decode 那么小的消息）的用时，按两台所在网段（/24）；同网段 = "intra"。
+        校正里没有这一对网段 → 用已知跨网段的均值；没有校正 → None（走 Net 的估计）。"""
+        links = (self.cal or {}).get("pp_link_ms")
+        if not links:
+            return None
+        k = link_class(self.net.ip.get(a, ""), self.net.ip.get(b, ""))
+        if k in links:
+            return float(links[k])
+        cross = [float(v) for kk, v in links.items() if kk != "intra"]
+        return sum(cross) / len(cross) if cross else float(links.get("intra", 0.0))
+
+    def pp_hop(self, a: str, b: str, nbytes: float) -> float:
+        if a == b:
+            return 0.0
+        v = self.pp_link_ms(a, b)
+        if v is None:
+            return self.hop(a, b, nbytes) + self.pp_hop_ms
+        return v + self.net.xfer(a, b, nbytes)
+
     def pp_hops(self, e: Engine, nbytes: float) -> float:
-        return sum(self.hop(x.node, y.node, nbytes) + self.pp_hop_ms
-                   for x, y in zip(e.stages, e.stages[1:]))
+        return sum(self.pp_hop(x.node, y.node, nbytes) for x, y in zip(e.stages, e.stages[1:]))
 
     def step_decode(self, e: Engine, ctx: float, b: int) -> float:
         """引擎一步 decode（批 b）：各级 + PP 各跳 + 采样那一级的每步固定开销 + token 回首级。"""
-        t = sum(self.stage_decode(s, ctx, b) for s in e.stages) + self.pp_hops(e, b * self.hidden_bytes)
-        if len(e.stages) > 1:
+        bd = (self.cal or {}).get("back_decode") if e.role != "front" else None
+        if bd:
+            t = (sum(cal_lookup(bd.get("scale"), s.gpu, 1.0) * self.stage_decode(s, ctx, b) for s in e.stages)
+                 + float(bd.get("stage_ms") or 0.0) * len(e.stages))
+        else:
+            t = sum(self.stage_decode(s, ctx, b) for s in e.stages)
+        t += self.pp_hops(e, b * self.hidden_bytes)
+        if len(e.stages) > 1 and not (self.cal or {}).get("pp_link_ms"):   # 校正过的 PP 跳已含 token 回首级
             t += self.hop(e.stages[-1].node, e.stages[0].node, 8 * b)
         if self.use_overhead:
             t += self.perf.overhead(e.stages[-1].gpu, e.mean_experts, ctx, b)
         return t
 
+    def step_prefill_table(self, e: Engine, n: int) -> float:
+        """只查表：各级 prefill 之和（不含 PP 跳与固定开销）。"""
+        return sum(self.stage_prefill(s, n) for s in e.stages)
+
     def step_prefill(self, e: Engine, n: int) -> float:
+        cal = self.cal or {}
+        if e.role == "front" and cal.get("front_prefill"):
+            v = cal_lookup(cal["front_prefill"], e.stages[0].gpu)
+            if v:
+                return (float(v["scale"]) * self.step_prefill_table(e, n) + float(v["fixed_ms"])
+                        + self.pp_hops(e, n * self.hidden_bytes))
+        bp = cal.get("back_prefill") if e.role != "front" else None
+        if bp:
+            return (sum(cal_lookup(bp.get("scale"), s.gpu, 1.0) * self.stage_prefill(s, n) for s in e.stages)
+                    + float(bp.get("stage_ms") or 0.0) * len(e.stages) + self.pp_hops(e, n * self.hidden_bytes))
         t = sum(self.stage_prefill(s, n) for s in e.stages) + self.pp_hops(e, n * self.hidden_bytes)
         if self.use_overhead:
             t += self.prefill_fixed(e, n)
@@ -251,9 +314,13 @@ class Model:
         def tpot(c: float) -> float:
             t = self.step_decode(back, c, b)
             if front is not None:
-                t += (self.step_decode(front, c, self.front_batch)
-                      + self.hop(front.stages[-1].node, back.stages[0].node, self.hidden_bytes)
-                      + self.hop(back.stages[-1].node, front.stages[0].node, 8))
+                t += self.step_decode(front, c, self.front_batch)
+                gap = cal_lookup((self.cal or {}).get("front_gap_ms") or {}, front.stages[0].gpu)
+                if gap is not None:                          # 校正：前后段之间每 token 实测多出来的
+                    t += float(gap)
+                else:
+                    t += (self.hop(front.stages[-1].node, back.stages[0].node, self.hidden_bytes)
+                          + self.hop(back.stages[-1].node, front.stages[0].node, 8))
             return t
 
         k = n_gen - 1
@@ -378,6 +445,7 @@ def simulate(stages: Mapping, real: Mapping, model: Model, node_gpu: Mapping[str
             "run": {"saturate": satw, "simulator": "numsim"},
             "numsim": {"route": route, "front_batch": model.front_batch, "hop_ms": model.hop_ms,
                        "pf_overhead": (model.pf_overhead_per if model.use_pf_overhead else "off"),
+                       "serve_cal": bool(model.cal),
                        "pp_hop_ms": model.pp_hop_ms, "use_overhead": model.use_overhead, "engines": eng_doc}}
 
 
@@ -424,6 +492,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="prefill 不用 layer_bench 测的 prefill 固定开销（退回 decode 每步固定开销，旧行为）")
     r.add_argument("--pf-overhead-per", choices=("stage", "engine"), default="stage",
                    help="prefill 固定开销算几次：PP 每一级各一次（默认），或每个引擎一次")
+    r.add_argument("--serve-cal", default=None, metavar="JSON",
+                   help="部署校正（servecal.py fit 写的）：按卡型把 prefill / 后段 decode 的查表值换成部署条件下的")
     r.add_argument("--route", choices=("replay", "least-free"), default="least-free",
                    help="replay = 去真机里它去的那个后段；least-free = 同类里最先空出来的")
     r.add_argument("--client-ms", type=float, default=0.0)
@@ -442,7 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     net = Net(ip=ip, lat=nm["lat"], bw=nm["bw"])
     model = Model(PerfLookup(load_perf(a.layer_bench)), net, hop_ms=a.hop_ms, pp_hop_ms=a.pp_hop_ms,
                   front_batch=a.front_batch, use_overhead=not a.no_overhead,
-                  use_pf_overhead=not a.no_pf_overhead, pf_overhead_per=a.pf_overhead_per)
+                  use_pf_overhead=not a.no_pf_overhead, pf_overhead_per=a.pf_overhead_per,
+                  cal=json.loads(Path(a.serve_cal).read_text(encoding="utf-8")) if a.serve_cal else None)
     doc = simulate(stages, real, model, node_gpu, route=a.route, client_ms=a.client_ms, label=a.label)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
