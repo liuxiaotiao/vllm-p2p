@@ -286,7 +286,9 @@ def _cmp_steps(a: list[dict], b: list[dict]) -> dict:
     """a、b 是同一条序列上逐步的 logprob（同一 chosen token）。"""
     assert [s["chosen"] for s in a] == [s["chosen"] for s in b]
     d = [abs(x["lp"] - y["lp"]) for x, y in zip(a, b)]
-    ov = [len(set(x["top"]) & set(y["top"])) / max(len(x["top"]), 1) for x, y in zip(a, b)]
+    # vLLM 那边的结果经过一次 JSON（dict 的键变成了字符串），参考那边是 int —— 统一成 int 再比
+    ov = [len({int(k) for k in x["top"]} & {int(k) for k in y["top"]}) / max(len(x["top"]), 1)
+          for x, y in zip(a, b)]
     return {"max_lp_diff": max(d) if d else 0.0, "mean_lp_diff": sum(d) / len(d) if d else 0.0,
             "top5_overlap": sum(ov) / len(ov) if ov else 1.0}
 
@@ -358,8 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         for f in stats_dir.glob("*.jsonl"):
             f.unlink()
     runs = {}
-    for name, ov in (("stock", None), ("partial-full", full_ov), ("partial-sub", part_ov),
-                     ("partial-stats", stats_ov)):
+    for name, ov in (("stock", None), ("stock-again", None), ("partial-full", full_ov),
+                     ("partial-sub", part_ov), ("partial-stats", stats_ov)):
         print(f"  vLLM {name} …", flush=True)
         runs[name] = _run_vllm(ckpt, a.dtype, ov, a.tokens, a.eager, wd / f"{name}.json",
                                stats_dir if name == "partial-stats" else None)
@@ -371,14 +373,24 @@ def main(argv: list[str] | None = None) -> int:
     checks: list[tuple[str, bool, str]] = []
     rep: dict = {"dtype": a.dtype, "tol": tol, "prompts": []}
 
+    def _maxdiff(ra: dict, rb: dict) -> float:
+        if not all(x["tokens"] == y["tokens"] for x, y in zip(ra["prompts"], rb["prompts"])):
+            return math.inf
+        return max((_cmp_steps(x["steps"], y["steps"])["max_lp_diff"]
+                    for x, y in zip(ra["prompts"], rb["prompts"])), default=0.0)
+
+    # 0. 同一配置跑两次的差（非确定性的底）：有的内核（如 Qwen3-Next 的 Gated DeltaNet）每次跑数值
+    #    不完全一样；「应当逐位相同」的检查以它为容差，否则这些检查量到的只是跑与跑之间的抖动
+    rr = _maxdiff(runs["stock"], runs["stock-again"])
+    rep["run_to_run"] = rr
+    tol_same = max(1e-5, 2 * rr) if math.isfinite(rr) else 1e-5
+    print(f"  原生跑两次的差（非确定性的底）：max |Δlogprob| = {rr:.2e}"
+          + ("（确定）" if rr <= 1e-5 else "（不确定 —— 下面「应当相同」的检查容差放到它的 2 倍）"))
+
     # 1. 部分专家模型全装 ≡ 原生
-    same_tok = all(x["tokens"] == y["tokens"] for x, y in
-                   zip(runs["stock"]["prompts"], runs["partial-full"]["prompts"]))
-    d_pf = max((_cmp_steps(x["steps"], y["steps"])["max_lp_diff"] for x, y in
-                zip(runs["stock"]["prompts"], runs["partial-full"]["prompts"])), default=0.0) \
-        if same_tok else math.inf
-    checks.append(("部分专家模型全装 ≡ vLLM 原生（逐 token）", same_tok and d_pf <= 1e-5,
-                   f"max |Δlogprob| = {d_pf:.2e}"))
+    d_pf = _maxdiff(runs["stock"], runs["partial-full"])
+    checks.append(("部分专家模型全装 ≡ vLLM 原生（逐 token）", d_pf <= tol_same,
+                   f"max |Δlogprob| = {d_pf:.2e}（容差 {tol_same:.1e}）"))
     checks.append(("部分专家模型确实被选用", runs["partial-sub"]["arch"] == [arch],
                    f"architectures = {runs['partial-sub']['arch']}"))
 
@@ -411,10 +423,9 @@ def main(argv: list[str] | None = None) -> int:
                    f"最低 {min(c['top5_overlap'] for c in part):.0%}"))
 
     # 4. A5 钩子：不改输出；记下的统计与参考实现自己数的一致
-    same = all(x["tokens"] == y["tokens"] and _cmp_steps(x["steps"], y["steps"])["max_lp_diff"]
-               <= 1e-5 for x, y in zip(runs["partial-sub"]["prompts"],
-                                       runs["partial-stats"]["prompts"]))
-    checks.append(("开统计钩子不改输出（≡ partial-sub）", same, "逐 token、逐 logprob"))
+    d_hook = _maxdiff(runs["partial-sub"], runs["partial-stats"])
+    checks.append(("开统计钩子不改输出（≡ partial-sub）", d_hook <= tol_same,
+                   f"逐 token、逐 logprob：max |Δ| = {d_hook:.2e}（容差 {tol_same:.1e}）"))
     recs = {}
     for f in sorted(stats_dir.glob("*.jsonl")):
         for ln in f.read_text(encoding="utf-8").splitlines():
@@ -449,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
                 sel += int(np.asarray(lay[l0b + 1].count).sum())
             if hook_ntl != ntl or r["n_seen"] != len(seen):
                 dm.append(1.0)
-        checks.append(("钩子的 body 逐层计数 = 参考实现", eq >= 0.9 * tot,
+        body_ok = eq >= 0.9 * tot or (rr > 1e-5 and l1 <= 0.15 * max(sel, 1))
+        checks.append(("钩子的 body 逐层计数 = 参考实现", body_ok,
                        f"{eq}/{tot} 层完全相同；不同的合计 {l1}/{sel} 次选择换了专家（{l1 / max(sel, 1):.2%}）"
                        f"（随机权重上 fp 舍入偶尔会让并列的 top-k 换位）"))
         checks.append(("钩子的 miss = 参考实现", max(dm) <= 0.02,
