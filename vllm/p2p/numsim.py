@@ -95,7 +95,7 @@ def link_class(ip_a: str, ip_b: str) -> str:
     return "-".join(sorted((na, nb)))
 
 
-__all__ = ["Stage", "Engine", "PerfLookup", "cal_lookup", "link_class", "bench_ms", "front_pad_ms", "engines_from_stages", "simulate", "main"]
+__all__ = ["Stage", "Engine", "PerfLookup", "cal_lookup", "link_class", "bench_ms", "front_pad_ms", "engines_from_stages", "model_layer_types", "simulate", "main"]
 
 
 # --------------------------------------------------------------------------- #
@@ -117,14 +117,14 @@ class PerfLookup:
                 return a, b, (experts - a) / (b - a)
         return es[-1], es[-1], 0.0
 
-    def decode(self, gpu: str, experts: float, ctx: float, batch: int) -> float:
-        g = self.perf[gpu]
+    def decode(self, gpu: str, experts: float, ctx: float, batch: int, ltype: str | None = None) -> float:
+        g = self.perf[gpu].for_type(ltype)
         a, b, w = self._bracket(g, experts)
         va = g.decode_ms(a, ctx, batch)
         return va if w == 0 else va + w * (g.decode_ms(b, ctx, batch) - va)
 
-    def prefill(self, gpu: str, experts: float, n: int) -> float:
-        g = self.perf[gpu]
+    def prefill(self, gpu: str, experts: float, n: int, ltype: str | None = None) -> float:
+        g = self.perf[gpu].for_type(ltype)
         a, b, w = self._bracket(g, experts)
         va = g.prefill_ms(a, n)
         return va if w == 0 else va + w * (g.prefill_ms(b, n) - va)
@@ -154,6 +154,7 @@ class Stage:
     node: str
     gpu: str
     experts: list[float]                 # 这一级每层的驻留专家数
+    types: list[str] | None = None       # 这一级每层的注意力类型（混合注意力模型才有；查分层型的表）
 
 
 @dataclass
@@ -185,10 +186,26 @@ def _layer_experts(ch: Mapping, lo: int, n_total: int) -> dict[int, int]:
     return {int(k): len(v) for k, v in le.items() if v}
 
 
+def model_layer_types(stages: Mapping) -> list[str] | None:
+    """整模型每层的注意力类型（0-based）：stages 里写了 layer_types 就用；Qwen3-Next（family 或
+    48 层 × 512 专家）按每 4 层第 4 层是全注意力；别的模型 None（每层都一样，用合并的表）。"""
+    from vllm.p2p import models
+    if isinstance(stages.get("layer_types"), list):
+        return [str(x) for x in stages["layer_types"]]
+    n, E = int(stages.get("n_layers") or 0), int(stages.get("n_experts") or 0)
+    if stages.get("family") == "qwen3_next" or (n, E) == (48, 512):
+        return models.layer_types({"num_hidden_layers": n or 48, "full_attention_interval": 4})
+    return None
+
+
 def engines_from_stages(stages: Mapping, node_gpu: Mapping[str, str]) -> dict[str, Engine]:
     """stages.json（分段：fronts / backs）或 channels.json（整条流水线：channels）→ {名字: Engine}。"""
     E = int(stages.get("n_experts") or 64)
     out: dict[str, Engine] = {}
+    LT = model_layer_types(stages)
+
+    def types(lo: int, k: int) -> list[str] | None:              # 0-based 起层、层数
+        return [LT[l] if l < len(LT) else LT[-1] for l in range(lo, lo + k)] if LT else None
 
     def gpu_of(n: str) -> str:
         g = node_gpu.get(n)
@@ -202,7 +219,8 @@ def engines_from_stages(stages: Mapping, node_gpu: Mapping[str, str]) -> dict[st
             le = _layer_experts(ch, lo, E) if ch["role"] == "back" else {}
             sts, cur = [], lo
             for node, k in zip(ch["nodes"], ch["partition"]):
-                sts.append(Stage(node, gpu_of(node), [float(le.get(l, E)) for l in range(cur, cur + int(k))]))
+                sts.append(Stage(node, gpu_of(node), [float(le.get(l, E)) for l in range(cur, cur + int(k))],
+                                 types(cur, int(k))))
                 cur += int(k)
             out[ch["name"]] = Engine(ch["name"], ch["role"], ch.get("task"), sts)
     else:
@@ -211,12 +229,14 @@ def engines_from_stages(stages: Mapping, node_gpu: Mapping[str, str]) -> dict[st
             if ch.get("stages"):
                 for s in ch["stages"]:
                     a, b = (int(x) for x in s["layers"])             # 1-based、含两端
-                    sts.append(Stage(s["node"], gpu_of(s["node"]), [float(s.get("n_experts") or E)] * (b - a + 1)))
+                    sts.append(Stage(s["node"], gpu_of(s["node"]), [float(s.get("n_experts") or E)] * (b - a + 1),
+                                     types(a - 1, b - a + 1)))
             else:
                 le = _layer_experts(ch, 0, E)
                 cur = 0
                 for node, k in zip(ch["nodes"], ch["partition"]):
-                    sts.append(Stage(node, gpu_of(node), [float(le.get(l, E)) for l in range(cur, cur + int(k))]))
+                    sts.append(Stage(node, gpu_of(node), [float(le.get(l, E)) for l in range(cur, cur + int(k))],
+                                     types(cur, int(k))))
                     cur += int(k)
             out[ch["name"]] = Engine(ch["name"], "full", ch.get("task"), sts)
     return out
@@ -240,10 +260,12 @@ class Model:
     ctx_step: int = 16                   # 对上下文积分的步长（TPOT 对上下文分段线性，步长小就几乎精确）
 
     def stage_decode(self, s: Stage, ctx: float, b: int) -> float:
-        return sum(self.perf.decode(s.gpu, e, ctx, b) for e in s.experts)
+        ts = s.types or [None] * len(s.experts)
+        return sum(self.perf.decode(s.gpu, e, ctx, b, t) for e, t in zip(s.experts, ts))
 
     def stage_prefill(self, s: Stage, n: int) -> float:
-        return sum(self.perf.prefill(s.gpu, e, n) for e in s.experts)
+        ts = s.types or [None] * len(s.experts)
+        return sum(self.perf.prefill(s.gpu, e, n, t) for e, t in zip(s.experts, ts))
 
     def hop(self, a: str, b: str, nbytes: float) -> float:
         if a == b:

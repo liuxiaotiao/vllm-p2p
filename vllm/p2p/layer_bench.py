@@ -39,6 +39,14 @@ fp16、模型族的注意力后端（TRITON_ATTN / TRITON_MLA）、CUDA Graph（
   一步做完、不和 decode 混在同一步里。
 * prefill：B=1、长 P 的 prompt 只生成 1 个 token 的耗时（每条 prompt 都是新随机的，不命中前缀缓存）。
 
+* 混合注意力模型（Qwen3-Next：每 4 层里 3 层 Gated DeltaNet 线性注意力 + 1 层全注意力）：两种层的耗时
+  不一样（线性注意力每 token 定长，全注意力随上下文涨），`--layer-design typed`（这类模型默认）分开量 ——
+  三次引擎：基础 [线性, 全]、再多 k 层线性、再多 k 层全注意力（每次两种层都有，混合模型的状态槽与 KV 两套
+  分配器都在），拟合 T = 截距 + 线性层数·a + 全注意力层数·f。k 按显存自动挑（512 个专家一层约 3.2 GiB，
+  A30 / RTX6000 k = 3、T4 k = 1），词表默认改成 32768 省 embed / lm_head 的显存（与层数无关，相减时抵掉）。
+  输出多了 `decode_by_type[层型][E][C][B]` / `prefill_by_type[层型][E][P]`；`decode` / `prefill` 是按整模型
+  配比（3:1）的每层平均。numsim 按每一级里两种层的实际个数分别查表。
+
 随机权重的路由近似均匀，batch > 1 时碰到的专家数比真实路由（偏斜）略多 —— decode 的单条
 （B=1）几乎不受影响，大 batch 的数偏保守。
 
@@ -280,10 +288,16 @@ def summarise(raw: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
     for r in raw["runs"]:
         by_e.setdefault(int(r["experts"]), []).append(r)
     decode, prefill, overhead, memory, pf_overhead = {}, {}, {}, {}, {}
+    typed = any(r.get("layer_types") for r in raw["runs"])
+    by_type: dict[str, dict] = {"decode": {}, "prefill": {}}
+    mix = raw.get("type_mix") or {"linear_attention": 0.75, "full_attention": 0.25}
     for e, runs in sorted(by_e.items(), reverse=True):
         mem = summarise_memory(runs)
         if mem:
             memory[str(e)] = mem
+        if typed:
+            _summarise_typed(runs, str(e), mix, decode, prefill, overhead, pf_overhead, by_type)
+            continue
         if len({int(r["layers"]) for r in runs}) < 2:
             continue
         cs = sorted({int(c) for r in runs for c in r["decode"]})
@@ -309,6 +323,10 @@ def summarise(raw: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
                 pf_overhead[str(e)][str(p)] = round(ic, 3)
     ref = ref_ms(decode, ref_experts=ref_experts, ref_batch=ref_batch, ref_context=ref_context)
     out = {k: v for k, v in raw.items() if k != "runs"}
+    if typed:
+        # 每种层各自的表（numsim 按每级里两种层的实际个数用）；decode / prefill 是按整模型配比的「每层平均」
+        out["decode_by_type"] = by_type["decode"]
+        out["prefill_by_type"] = by_type["prefill"]
     out.update(decode=decode, prefill=prefill, decode_overhead_ms=overhead, prefill_overhead_ms=pf_overhead,
                memory=memory,
                runs=raw["runs"],
@@ -317,6 +335,48 @@ def summarise(raw: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
                         "definition": "decode 一步、每层、毫秒（ref_batch 条请求同时 decode 时每条请求每层"
                                       "等的时间；ref_context = mean 时对各上下文长度取均值）"})
     return out
+
+
+def _summarise_typed(runs: Sequence[Mapping], e: str, mix: Mapping[str, float], decode: dict, prefill: dict,
+                     overhead: dict, pf_overhead: dict, by_type: dict) -> None:
+    """混合注意力：每个 (上下文, batch) 用三次引擎的耗时拟合 T = 截距 + 线性层数·a + 全注意力层数·f。"""
+    lin, full = TYPED_BASE
+    cnt = [(sum(t == lin for t in r["layer_types"]), sum(t == full for t in r["layer_types"]), r)
+           for r in runs if r.get("layer_types")]
+    if len({(nl, nf) for nl, nf, _ in cnt}) < 3:
+        return
+    wl, wf = float(mix.get(lin, 0.75)), float(mix.get(full, 0.25))
+    s = (wl + wf) or 1.0
+    wl, wf = wl / s, wf / s
+    dl = by_type["decode"].setdefault(lin, {}).setdefault(e, {})
+    df = by_type["decode"].setdefault(full, {}).setdefault(e, {})
+    decode[e], overhead[e] = {}, {}
+    cs = sorted({int(c) for _, _, r in cnt for c in r["decode"]})
+    for c in cs:
+        bs = sorted({int(b) for _, _, r in cnt for b in (r["decode"].get(str(c)) or {})})
+        for b in bs:
+            pts = [(nl, nf, r["decode"][str(c)][str(b)]) for nl, nf, r in cnt
+                   if str(b) in (r["decode"].get(str(c)) or {})]
+            fit = fit_typed(pts) if len(pts) >= 3 else None
+            if fit is None:
+                continue
+            a_, f_, o_ = fit
+            dl.setdefault(str(c), {})[str(b)] = round(a_, 4)
+            df.setdefault(str(c), {})[str(b)] = round(f_, 4)
+            decode[e].setdefault(str(c), {})[str(b)] = round(wl * a_ + wf * f_, 4)
+            overhead[e].setdefault(str(c), {})[str(b)] = round(o_, 3)
+    pl = by_type["prefill"].setdefault(lin, {}).setdefault(e, {})
+    pf = by_type["prefill"].setdefault(full, {}).setdefault(e, {})
+    prefill[e], pf_overhead[e] = {}, {}
+    for p in sorted({int(p) for _, _, r in cnt for p in r["prefill"]}):
+        pts = [(nl, nf, r["prefill"][str(p)]) for nl, nf, r in cnt if str(p) in r["prefill"]]
+        fit = fit_typed(pts) if len(pts) >= 3 else None
+        if fit is None:
+            continue
+        a_, f_, o_ = fit
+        pl[str(p)], pf[str(p)] = round(a_, 4), round(f_, 4)
+        prefill[e][str(p)] = round(wl * a_ + wf * f_, 4)
+        pf_overhead[e][str(p)] = round(o_, 3)
 
 
 def ref_ms(decode: Mapping, *, ref_experts: int = 128, ref_batch: int = 1,
@@ -374,6 +434,10 @@ def aggregate(results: Sequence[Mapping], *, ref_experts: int | None = None, ref
             "prefill_overhead_ms": _nested_mean([r.get("prefill_overhead_ms") for r in rs]),
             "memory": _nested_mean([r.get("memory") for r in rs]),
         }
+        if any(r.get("decode_by_type") for r in rs):
+            out[g]["decode_by_type"] = _nested_mean([r.get("decode_by_type") for r in rs])
+            out[g]["prefill_by_type"] = _nested_mean([r.get("prefill_by_type") for r in rs])
+            out[g]["type_mix"] = rs[0].get("type_mix")
     return out
 
 
@@ -461,7 +525,8 @@ def _prepare_model_dir(src: Path, dst: Path) -> Path:
 
 
 def _overrides(n_layers: int, n_experts: int, total_experts: int | None = None,
-               cfg: Mapping | None = None) -> dict:
+               cfg: Mapping | None = None, layer_types: Sequence[str] | None = None,
+               vocab_size: int | None = None) -> dict:
     """引擎的 hf_overrides：按模型族的部分专家架构、只建 ``n_layers`` 层、每层驻留前 ``n_experts`` 个。
 
     GLM-4.7-Flash 的第 0 层是稠密层：量的是 **MoE 层**，所以把 ``first_k_dense_replace`` 改成 0
@@ -474,9 +539,85 @@ def _overrides(n_layers: int, n_experts: int, total_experts: int | None = None,
     if fam.name == "glm4_moe_lite":
         ov["first_k_dense_replace"] = 0
         ov["num_nextn_predict_layers"] = 0
+    if layer_types is not None:                     # 混合注意力：逐层指定线性 / 全注意力
+        ov["num_hidden_layers"] = len(layer_types)
+        ov["layer_types"] = list(layer_types)
+        n_layers = len(layer_types)
+    if vocab_size:                                   # 词表只影响 embed / lm_head（与层数无关，相减时抵掉）
+        ov["vocab_size"] = int(vocab_size)
     if n_experts < total:
         ov["p2p_layer_experts"] = {str(l): list(range(n_experts)) for l in range(n_layers)}
     return ov
+
+
+# --------------------------------------------------------------------------- #
+# 混合注意力（Qwen3-Next）：线性注意力层与全注意力层分开量
+# --------------------------------------------------------------------------- #
+TYPED_BASE = ("linear_attention", "full_attention")
+
+
+def typed_design(extra: int) -> list[tuple[str, list[str]]]:
+    """三次引擎：基础 = [线性, 全]；再各多 ``extra`` 层线性 / 全注意力。每次都两种层都有（混合模型的
+    状态与 KV 两套分配器都在），三次的差就分出「一层线性注意力」与「一层全注意力」各多少毫秒。"""
+    lin, full = TYPED_BASE
+    return [("base", [lin, full]), ("lin", [lin, full] + [lin] * extra), ("full", [lin, full] + [full] * extra)]
+
+
+def type_mix(cfg: Mapping) -> dict[str, float]:
+    """整个模型里两种层各占多少（合并成「每层平均」时的权重；Qwen3-Next 是 3:1）。"""
+    from vllm.p2p import models
+    lt = models.layer_types(cfg) or []
+    n = len(lt) or 1
+    return {t: round(sum(x == t for x in lt) / n, 4) for t in TYPED_BASE}
+
+
+def layer_bytes_estimate(cfg: Mapping, experts: int, dtype_bytes: int = 2) -> int:
+    """一层大约多少字节（按 config 估：路由专家 + 共享专家 + 路由 + 注意力 ≈ 4·h²）。只用来挑层数。"""
+    h = int(cfg["hidden_size"])
+    mi = int(cfg.get("moe_intermediate_size") or cfg.get("intermediate_size") or 0)
+    si = int(cfg.get("shared_expert_intermediate_size") or 0)
+    from vllm.p2p import models
+    tot = models.n_experts_of(cfg)
+    return dtype_bytes * (experts * 3 * h * mi + 3 * h * si + h * tot + 4 * h * h)
+
+
+def pick_type_extra(cfg: Mapping, experts: int, mem_total_mb: float, gpu_mem: float, vocab: int,
+                    headroom_gib: float = 2.5, max_extra: int = 3) -> int:
+    """在显存里放得下的前提下，多出来的层数尽量多（差越大噪声越小）；放不下 1 层就返回 0。"""
+    avail = mem_total_mb * MiB * gpu_mem - headroom_gib * 1024 ** 3 - 2 * 2 * vocab * int(cfg["hidden_size"])
+    lb = layer_bytes_estimate(cfg, experts)
+    for k in range(max_extra, 0, -1):
+        if (len(TYPED_BASE) + k) * lb <= avail:
+            return k
+    return 0
+
+
+def _solve(A: list[list[float]], b: list[float]) -> list[float] | None:
+    n = len(A)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(n):
+        piv = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[piv][c]) < 1e-12:
+            return None
+        M[c], M[piv] = M[piv], M[c]
+        for r in range(n):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                M[r] = [x - f * y for x, y in zip(M[r], M[c])]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+def fit_typed(points: Sequence[tuple[int, int, float]]) -> tuple[float, float, float] | None:
+    """[(线性层数, 全注意力层数, 毫秒)] → (每层线性, 每层全注意力, 截距)。最小二乘。"""
+    X = [[1.0, float(nl), float(nf)] for nl, nf, _ in points]
+    y = [float(t) for *_, t in points]
+    A = [[sum(r[i] * r[j] for r in X) for j in range(3)] for i in range(3)]
+    b = [sum(r[i] * t for r, t in zip(X, y)) for i in range(3)]
+    sol = _solve(A, b)
+    if sol is None:
+        return None
+    o, a, f = sol
+    return a, f, o
 
 
 def family_defaults(cfg: Mapping) -> tuple[list[int], str]:
@@ -546,6 +687,8 @@ def _worker(argv: Sequence[str]) -> int:
     ap.add_argument("--dtype", default="half")
     ap.add_argument("--attention-backend", default="TRITON_ATTN", help="auto = vLLM 自选")
     ap.add_argument("--eager", action="store_true")
+    ap.add_argument("--layer-types", default=None, help="逗号分隔的每层类型（混合注意力模型）")
+    ap.add_argument("--vocab-size", type=int, default=None)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     # collective_rpc 要把 mem_probe 这个函数发给 worker（按模块路径引用，worker 里同样 import 得到）
@@ -554,12 +697,15 @@ def _worker(argv: Sequence[str]) -> int:
     from vllm import LLM
 
     cfg = json.loads((Path(a.model_dir) / "config.json").read_text(encoding="utf-8"))
+    lts = [x for x in a.layer_types.split(",") if x] if a.layer_types else None
+    if lts:
+        a.layers = len(lts)
     batches = [int(x) for x in a.batches.split(",") if x]
     prefill = [int(x) for x in a.prefill.split(",") if x]
     contexts = [int(x) for x in a.contexts.split(",") if x]
     mml = max([max(contexts) + a.decode_steps + 8, *(p + 8 for p in prefill)])
     kw = dict(model=a.model_dir, dtype=a.dtype, load_format="dummy", skip_tokenizer_init=True,
-              hf_overrides=_overrides(a.layers, a.experts, cfg=cfg),
+              hf_overrides=_overrides(a.layers, a.experts, cfg=cfg, layer_types=lts, vocab_size=a.vocab_size),
               max_model_len=mml, max_num_seqs=max(batches), gpu_memory_utilization=a.gpu_mem,
               # B 条的 prefill 一步做完，不和 decode 混在同一步里（显存账里的峰值也就按这个算）
               max_num_batched_tokens=max(mml, max(batches) * max(contexts)),
@@ -571,7 +717,8 @@ def _worker(argv: Sequence[str]) -> int:
         kw["attention_backend"] = a.attention_backend
     t0 = time.perf_counter()
     llm = LLM(**kw)
-    print(f"  [L={a.layers} E={a.experts}] 引擎起好 {time.perf_counter() - t0:.0f}s", flush=True)
+    tag = "".join("F" if t == "full_attention" else "L" for t in lts) if lts else f"L={a.layers}"
+    print(f"  [{tag} E={a.experts}] 引擎起好 {time.perf_counter() - t0:.0f}s", flush=True)
 
     def probe():
         try:
@@ -585,9 +732,11 @@ def _worker(argv: Sequence[str]) -> int:
         print(f"    显存：每层权重 {w:.1f} MiB，层外权重 {m0['non_layer_param_bytes'] / MiB:.0f} MiB，"
               f"KV {m0['kv_bytes'] / MiB:.0f} MiB（{m0['kv_tokens']} token）", flush=True)
     res = measure(llm, batches=batches, contexts=contexts, decode_steps=a.decode_steps,
-                  prefill_lens=prefill, repeats=a.repeats, vocab=int(cfg["vocab_size"]),
+                  prefill_lens=prefill, repeats=a.repeats, vocab=int(a.vocab_size or cfg["vocab_size"]),
                   log=lambda s: print(s, flush=True))
     res.update(layers=a.layers, experts=a.experts, mem={"after_init": m0, "after_run": probe()})
+    if lts:
+        res["layer_types"] = lts
     Path(a.out).write_text(json.dumps(res), encoding="utf-8")
     return 0
 
@@ -624,8 +773,30 @@ def cmd_run(a) -> int:
     if any(e > total_e or e < models.top_k_of(cfg) for e in experts):
         raise SystemExit(f"--experts 要在 [{cfg['num_experts_per_tok']}, {total_e}] 之间")
     node = a.node or os.environ.get("P2P_NODE") or os.uname().nodename
-    print(f"[layer_bench] {node}：{info.get('gpu')}，层数 {layers} × 专家 {experts}，batch {a.batches}，"
-          f"decode 上下文 {contexts}，prefill {prefill}，{'eager' if a.eager else 'CUDA Graph'}", flush=True)
+    # 层的设计：普通 = 同样的层起 2 / 6 层相减；混合注意力（Qwen3-Next）= 线性 / 全注意力分开量
+    lts_model = models.layer_types(cfg)
+    design = a.layer_design
+    if design == "auto":
+        design = "typed" if lts_model and len(set(lts_model)) > 1 else "count"
+    vocab = a.vocab_size
+    if design == "typed":
+        if vocab is None and int(cfg["vocab_size"]) > 32768:
+            vocab = 32768                       # 省 embed + lm_head 的显存（与层数无关，相减时抵掉）
+        k = a.type_extra or pick_type_extra(cfg, max(experts), float(info.get("mem_total_mb") or 24000),
+                                            a.gpu_mem, vocab or int(cfg["vocab_size"]))
+        if k <= 0:
+            raise SystemExit(f"✗ 这张卡放不下 {len(TYPED_BASE) + 1} 层 × {max(experts)} 个专家："
+                             "--experts 少给一些，或 --gpu-mem 调高")
+        design_runs = typed_design(k)
+        mix = type_mix(cfg)
+        plan_desc = f"线性 / 全注意力分开量（基础 [线性, 全] + 各多 {k} 层；整模型配比 {mix}）"
+    else:
+        design_runs = [(f"L{l}", None) for l in layers]
+        mix = None
+        plan_desc = f"层数 {layers}"
+    print(f"[layer_bench] {node}：{info.get('gpu')}，{plan_desc} × 专家 {experts}，batch {a.batches}，"
+          f"decode 上下文 {contexts}，prefill {prefill}，{'eager' if a.eager else 'CUDA Graph'}"
+          + (f"，词表改成 {vocab}" if vocab else ""), flush=True)
     env = dict(os.environ)
     env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     env.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -633,8 +804,9 @@ def cmd_run(a) -> int:
     with tempfile.TemporaryDirectory(prefix="layer_bench_") as td:
         mdir = _prepare_model_dir(Path(a.model_dir), Path(td) / "model")
         for e in experts:
-            for l in layers:
-                out = Path(td) / f"L{l}_E{e}.json"
+            for tag, lts in design_runs:
+                l = len(lts) if lts else int(tag[1:])
+                out = Path(td) / f"{tag}_E{e}.json"
                 cmd = [sys.executable, "-m", "vllm.p2p.layer_bench", "_worker", "--model-dir", str(mdir),
                        "--layers", str(l), "--experts", str(e), "--batches", a.batches,
                        "--prefill", ",".join(map(str, prefill)),
@@ -644,12 +816,16 @@ def cmd_run(a) -> int:
                        "--attention-backend", a.attention_backend, "--out", str(out)]
                 if a.eager:
                     cmd.append("--eager")
-                print(f"  → L={l} E={e} …", flush=True)
+                if lts:
+                    cmd += ["--layer-types", ",".join(lts)]
+                if vocab:
+                    cmd += ["--vocab-size", str(vocab)]
+                print(f"  → {tag}（{l} 层）E={e} …", flush=True)
                 p = subprocess.run(cmd, env=env, stdout=None if a.verbose else subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
                 if p.returncode != 0 or not out.is_file():
                     tail = "\n".join((p.stdout or "").splitlines()[-30:])
-                    print(f"✗ L={l} E={e} 失败（退出码 {p.returncode}）：\n{tail}", file=sys.stderr)
+                    print(f"✗ {tag}（{l} 层）E={e} 失败（退出码 {p.returncode}）：\n{tail}", file=sys.stderr)
                     return 2
                 if not a.verbose:
                     for ln in (p.stdout or "").splitlines():
@@ -665,7 +841,8 @@ def cmd_run(a) -> int:
            "attention": a.attention_backend, "cuda_graph": not a.eager, "contexts": contexts,
            "prefill_lengths": prefill,
            "decode_steps": a.decode_steps, "repeats": a.repeats, "model": cfg.get("architectures"),
-           "model_dir": str(a.model_dir), "layers_measured": layers, "runs": runs}
+           "model_dir": str(a.model_dir), "layers_measured": layers if design == "count" else None,
+           "layer_design": design, "type_mix": mix, "vocab_override": vocab, "runs": runs}
     res = summarise(raw, ref_experts=a.ref_experts, ref_batch=a.ref_batch, ref_context=a.ref_context)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -685,6 +862,15 @@ def print_table(res: Mapping, title: str | None = None) -> None:
         pf = (res.get("prefill") or {}).get(e) or {}
         if pf:
             print(f"  E={e:<4} prefill " + "  ".join(f"P={p}:{v:.2f}" for p, v in pf.items()))
+    for t, by_e in (res.get("decode_by_type") or {}).items():
+        name = "线性注意力" if t == "linear_attention" else "全注意力"
+        for e, by_c in by_e.items():
+            row = "  ".join(f"C={c}:{(d.get('1') if d.get('1') is not None else float('nan')):.3f}"
+                            for c, d in by_c.items())
+            pf = ((res.get("prefill_by_type") or {}).get(t) or {}).get(e) or {}
+            print(f"  E={e:<4} {name:<6} decode B=1 {row}")
+            if pf:
+                print(f"  {'':<7}{name:<6} prefill " + "  ".join(f"P={p}:{v:.2f}" for p, v in pf.items()))
     for e, m in (res.get("memory") or {}).items():
         def g(k, fmt="{:.1f}"):
             v = m.get(k)
@@ -758,6 +944,12 @@ def remote_command(node: str, a) -> str:
         args.append("--eager")
     if a.force:
         args.append("--force")
+    if getattr(a, "layer_design", "auto") != "auto":
+        args += ["--layer-design", a.layer_design]
+    if getattr(a, "type_extra", 0):
+        args += ["--type-extra", str(a.type_extra)]
+    if getattr(a, "vocab_size", None):
+        args += ["--vocab-size", str(a.vocab_size)]
     return (f"cd {shlex.quote(a.repo)} && {shlex.quote(a.python)} -m vllm.p2p.layer_bench "
             + " ".join(shlex.quote(x) for x in args))
 
@@ -887,7 +1079,8 @@ def resummarise(res: Mapping) -> dict:
         return dict(res)
     sm = res.get("summary") or {}
     raw = {k: v for k, v in res.items() if k not in ("decode", "prefill", "decode_overhead_ms",
-                                                    "prefill_overhead_ms", "memory", "summary")}
+                                                    "prefill_overhead_ms", "memory", "summary",
+                                                    "decode_by_type", "prefill_by_type")}
     return summarise(raw, ref_experts=int(sm.get("ref_experts") or 128), ref_batch=int(sm.get("ref_batch") or 1),
                      ref_context=sm.get("ref_context") or "mean")
 
@@ -996,6 +1189,13 @@ def _common(ap) -> None:
     ap.add_argument("--ref-context", default="mean",
                     help="summary.ms_per_layer 取哪个上下文长度；mean = 各长度均值（默认）")
     ap.add_argument("--force", action="store_true", help="卡上有别的进程也照量")
+    ap.add_argument("--layer-design", default="auto", choices=("auto", "count", "typed"),
+                    help="auto：混合注意力模型（Qwen3-Next）用 typed —— 线性 / 全注意力分开量；"
+                         "其余用 count —— 同样的层起 --layers 几次相减")
+    ap.add_argument("--type-extra", type=int, default=0,
+                    help="typed：比基础 [线性, 全] 各多几层（0 = 按显存自动挑，最多 3）")
+    ap.add_argument("--vocab-size", type=int, default=None,
+                    help="改小词表省显存（只影响 embed / lm_head，相减时抵掉）；typed 默认 32768")
 
 
 def main(argv: list[str] | None = None) -> int:

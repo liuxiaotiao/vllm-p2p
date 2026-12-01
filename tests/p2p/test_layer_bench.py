@@ -349,3 +349,64 @@ def test_prefill_overhead_kept_and_resummarised(tmp_path):
     assert agg["T4"]["prefill_overhead_ms"]["64"]["512"] == 60.0
     th = LB.theory_summary({"A30": {**agg["T4"], "gpu": "A30"}, "T4": agg["T4"]}, {"A30": 2, "T4": 1}, "A30")
     assert th["T4"]["prefill_overhead_ms"]["64"]["128"] == 80.0                # 也按算力比换算
+
+
+# --------------------------------------------------------------------------- #
+# 混合注意力（Qwen3-Next）：线性 / 全注意力分开量
+# --------------------------------------------------------------------------- #
+NEXT_CFG = {"architectures": ["Qwen3NextForCausalLM"], "model_type": "qwen3_next", "num_hidden_layers": 48,
+            "full_attention_interval": 4, "num_experts": 512, "num_experts_per_tok": 10, "hidden_size": 2048,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "vocab_size": 151936}
+
+
+def test_layer_types_and_mix() -> None:
+    from vllm.p2p import models
+    lt = models.layer_types(NEXT_CFG)
+    assert lt[:4] == ["linear_attention"] * 3 + ["full_attention"] and len(lt) == 48
+    assert models.layer_types({"num_hidden_layers": 2, "layer_types": ["full_attention", "linear_attention"]}) \
+        == ["full_attention", "linear_attention"]
+    assert models.layer_types({"num_hidden_layers": 48}) is None            # 非混合模型
+    assert LB.type_mix(NEXT_CFG) == {"linear_attention": 0.75, "full_attention": 0.25}
+
+
+def test_typed_overrides_and_design() -> None:
+    d = LB.typed_design(2)
+    assert [t for t, _ in d] == ["base", "lin", "full"]
+    assert d[1][1] == ["linear_attention", "full_attention", "linear_attention", "linear_attention"]
+    ov = LB._overrides(0, 256, cfg=NEXT_CFG, layer_types=d[2][1], vocab_size=32768)
+    assert ov["architectures"] == ["Qwen3NextPartialForCausalLM"] and ov["num_hidden_layers"] == 4
+    assert ov["layer_types"][-1] == "full_attention" and ov["vocab_size"] == 32768
+    assert sorted(ov["p2p_layer_experts"]) == ["0", "1", "2", "3"] and len(ov["p2p_layer_experts"]["0"]) == 256
+
+
+def test_pick_type_extra_fits_memory() -> None:
+    gib = LB.layer_bytes_estimate(NEXT_CFG, 512) / 1024 ** 3
+    assert 3.0 < gib < 3.4                                                    # 512 专家一层约 3.2 GiB（fp16）
+    assert LB.pick_type_extra(NEXT_CFG, 512, 24576, 0.85, 32768) == 3         # A30 / RTX6000：5 层
+    assert LB.pick_type_extra(NEXT_CFG, 512, 15360, 0.85, 32768) == 1         # T4：3 层
+    assert LB.pick_type_extra(NEXT_CFG, 512, 8192, 0.85, 32768) == 0          # 放不下
+
+
+def test_summarise_typed_recovers_per_type_time() -> None:
+    lin_ms, full_ms, oh = 0.5, 0.9, 3.0
+    runs = []
+    for _, lts in LB.typed_design(2):
+        nl = sum(t == "linear_attention" for t in lts)
+        nf = len(lts) - nl
+        t = lambda c: oh + nl * lin_ms + nf * (full_ms + c / 1024 * 0.2)   # 全注意力随上下文涨
+        runs.append({"layers": len(lts), "layer_types": lts, "experts": 512,
+                     "decode": {"128": {"1": t(128)}, "1024": {"1": t(1024)}},
+                     "prefill": {"512": oh + nl * 4.0 + nf * 6.0}})
+    res = LB.summarise({"runs": runs, "type_mix": LB.type_mix(NEXT_CFG)}, ref_experts=512)
+    lin = res["decode_by_type"]["linear_attention"]["512"]
+    full = res["decode_by_type"]["full_attention"]["512"]
+    assert lin["128"]["1"] == pytest.approx(0.5) and lin["1024"]["1"] == pytest.approx(0.5)
+    assert full["128"]["1"] == pytest.approx(0.925) and full["1024"]["1"] == pytest.approx(1.1)
+    assert res["decode"]["512"]["128"]["1"] == pytest.approx(0.75 * 0.5 + 0.25 * 0.925, abs=1e-3)
+    assert res["decode_overhead_ms"]["512"]["128"]["1"] == pytest.approx(3.0)
+    assert res["prefill_by_type"]["full_attention"]["512"]["512"] == pytest.approx(6.0)
+    assert res["prefill"]["512"]["512"] == pytest.approx(0.75 * 4 + 0.25 * 6, abs=1e-3)
+    agg = LB.aggregate([dict(res, gpu="NVIDIA A30", node="N01")])
+    assert agg["A30"]["decode_by_type"]["full_attention"]["512"]["1024"]["1"] == pytest.approx(1.1)
+    again = LB.resummarise(res)                                              # 重算不丢、不重复
+    assert again["decode_by_type"] == res["decode_by_type"]

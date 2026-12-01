@@ -30,3 +30,10 @@ def test_next_stage_and_loading(r) -> None:
     assert r["front_layers"] == ["Qwen3NextDecoderLayer"] * 2 + ["PPMissingLayer"] * 2
     assert r["front_norm"] == "AddResidual" and r["front_head"] == "PPMissingLayer"
     assert r["front_full"] and r["missing_raises"]
+
+
+def test_gdn_norm_follows_runtime_dtype(r) -> None:
+    """checkpoint 存 bf16、按 fp16 跑（Turing 卡只能这样）：线性注意力的 RMSNormGated 权重与输出都得是 fp16，
+    不能被 bf16 权重提升成 fp32（否则 out_proj 报 dtype 不一致，Qwen3-Next Petals 在 profile_run 就起不来）。"""
+    assert r["ckpt_dtype"] == "torch.bfloat16"
+    assert r["gdn_norm_dtype"] == "torch.float16" and r["gdn_norm_out_dtype"] == "torch.float16"

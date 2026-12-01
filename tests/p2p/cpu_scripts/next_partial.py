@@ -196,4 +196,24 @@ try:
     out["missing_raises"] = False
 except ValueError as e:
     out["missing_raises"] = "全局专家号 [7]" in str(e)
+# ---------------------------------------------------------------- 精度：checkpoint 存 bf16、按 fp16 跑
+# Qwen3-Next 的 checkpoint 是 bf16；Turing 卡只能 --dtype half。线性注意力里的 RMSNormGated 权重原来按
+# config.dtype（bf16）建，fp16 输入乘 bf16 权重被提升成 fp32，接着 out_proj（fp16）就报 dtype 不一致
+from vllm.utils.torch_utils import set_default_torch_dtype  # noqa: E402
+
+d16 = pathlib.Path(tempfile.mkdtemp())
+cfg16 = Qwen3NextConfig(**{k: v for k, v in cfg.to_dict().items() if k not in ("dtype", "torch_dtype")})
+cfg16.architectures = ["Qwen3NextForCausalLM"]
+cfg16.torch_dtype = "bfloat16"
+cfg16.save_pretrained(d16)
+mc16 = ModelConfig(model=str(d16), tokenizer=None, skip_tokenizer_init=True, dtype="float16",
+                   hf_overrides={"architectures": ["Qwen3NextPartialForCausalLM"]})
+vc16 = VllmConfig(model_config=mc16)
+with set_current_vllm_config(vc16), set_default_torch_dtype(torch.float16):
+    m16 = P.Qwen3NextPartialForCausalLM(vllm_config=vc16)
+la = m16.model.layers[0].linear_attn
+xx = torch.randn(3, la.head_v_dim, dtype=torch.float16)
+out.update(ckpt_dtype=str(getattr(vc16.model_config.hf_config, "dtype", None)),
+           gdn_norm_dtype=str(la.norm.weight.dtype),
+           gdn_norm_out_dtype=str(la.norm.forward_native(xx, torch.randn_like(xx)).dtype))
 print(json.dumps(out, ensure_ascii=False))

@@ -145,6 +145,21 @@ class GpuPerf:
     prefill: dict
     overhead: dict
     pf_overhead: dict = field(default_factory=dict)    # prefill_overhead_ms[E][P]：一次 prefill 的固定开销
+    # 混合注意力模型（Qwen3-Next）分层型的表：{"decode": {层型: decode[E][C][B]}, "prefill": {层型: prefill[E][P]}}
+    by_type: dict = field(default_factory=dict)
+
+    def for_type(self, layer_type: str | None) -> "GpuPerf":
+        """某种层（linear_attention / full_attention）自己的表；没有分层型的表就返回合并的（每层平均）。"""
+        if not layer_type:
+            return self
+        dec = (self.by_type.get("decode") or {}).get(layer_type)
+        if not dec:
+            return self
+        cache = self.__dict__.setdefault("_typed", {})
+        if layer_type not in cache:
+            pf = (self.by_type.get("prefill") or {}).get(layer_type) or self.prefill
+            cache[layer_type] = GpuPerf(self.gpu, dec, pf, self.overhead, self.pf_overhead)
+        return cache[layer_type]
 
     def prefill_overhead_ms(self, experts: int, n: int) -> float | None:
         """一次 prefill（n 个 token）与层数无关的固定开销；表里没有（旧的 layer_bench）就是 None。"""
@@ -247,9 +262,15 @@ def load_perf(paths: Sequence[str | Path]) -> dict[str, GpuPerf]:
         nums = [float(o) for o in objs if isinstance(o, (int, float))]
         return sum(nums) / len(nums) if nums else None
 
+    def by_type(rs):
+        if not any(r.get("decode_by_type") for r in rs):
+            return {}
+        return {"decode": mean_tree([r.get("decode_by_type") for r in rs]),
+                "prefill": mean_tree([r.get("prefill_by_type") for r in rs])}
+
     return {g: GpuPerf(g, mean_tree([r.get("decode") for r in rs]), mean_tree([r.get("prefill") for r in rs]),
                        mean_tree([r.get("decode_overhead_ms") for r in rs]),
-                       mean_tree([r.get("prefill_overhead_ms") for r in rs])) for g, rs in by.items()}
+                       mean_tree([r.get("prefill_overhead_ms") for r in rs]), by_type(rs)) for g, rs in by.items()}
 
 
 # --------------------------------------------------------------------------- #

@@ -100,3 +100,26 @@ def test_prefill_uses_measured_prefill_overhead():
     assert abs(m.step_prefill(e, 128) - (base + 1.0)) < 1e-9
     old = N.Model(N.PerfLookup(_perf()), m.net)                       # 旧表没有 prefill 固定开销
     assert abs(old.step_prefill(e, 128) - (base + 1.0)) < 1e-9
+
+
+def test_hybrid_layers_use_per_type_tables():
+    """Qwen3-Next：每级按自己那几层里线性 / 全注意力的个数分别查表。"""
+    perf = _perf()
+    for g in perf.values():
+        lin = {e: {c: {b: 0.1 for b in row} for c, row in t.items()} for e, t in g.decode.items()}
+        full = {e: {c: {b: 1.0 for b in row} for c, row in t.items()} for e, t in g.decode.items()}
+        g.by_type = {"decode": {"linear_attention": lin, "full_attention": full},
+                     "prefill": {"linear_attention": g.prefill, "full_attention": g.prefill}}
+    st = {"kind": "full", "family": "qwen3_next", "n_layers": 8, "n_experts": 64,
+          "channels": [{"name": "any-0", "task": "any",
+                        "stages": [{"node": "A", "layers": [1, 3]}, {"node": "B", "layers": [4, 8]}]}]}
+    assert N.model_layer_types(st) == ["linear_attention"] * 3 + ["full_attention"] + \
+        ["linear_attention"] * 3 + ["full_attention"]
+    e = N.engines_from_stages(st, GPU)["any-0"]
+    assert e.stages[0].types == ["linear_attention"] * 3
+    assert e.stages[1].types == ["full_attention"] + ["linear_attention"] * 3 + ["full_attention"]
+    m = _model()
+    m.perf = N.PerfLookup(perf)
+    assert abs(m.stage_decode(e.stages[0], 256, 1) - 0.3) < 1e-9
+    assert abs(m.stage_decode(e.stages[1], 256, 1) - (2 * 1.0 + 3 * 0.1)) < 1e-9
+    assert N.model_layer_types({"n_layers": 47, "n_experts": 64}) is None          # GLM：不分层型

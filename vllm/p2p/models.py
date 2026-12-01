@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = ["Family", "FAMILIES", "family_of", "family_by_name", "family_by_shape", "load_config",
-           "n_experts_of", "top_k_of", "dense_layers", "DEFAULT_FAMILY", "KNOWN_SHAPES"]
+           "n_experts_of", "top_k_of", "dense_layers", "layer_types", "LINEAR", "FULL", "DEFAULT_FAMILY", "KNOWN_SHAPES"]
 
 
 @dataclass(frozen=True)
@@ -106,6 +106,24 @@ def n_experts_of(cfg: Mapping) -> int:
 
 def top_k_of(cfg: Mapping) -> int:
     return int(cfg["num_experts_per_tok"])
+
+
+LINEAR, FULL = "linear_attention", "full_attention"
+
+
+def layer_types(cfg: Mapping) -> list[str] | None:
+    """每层的注意力类型（0-based）；只有混合注意力的模型（Qwen3-Next）才有，别的返回 None。
+
+    config 里有 ``layer_types`` 就用它；否则按 ``full_attention_interval``：第 l 层在
+    ``(l + 1) % interval == 0`` 时是全注意力，其余是线性注意力（Gated DeltaNet）。"""
+    n = int(cfg.get("num_hidden_layers") or 0)
+    lt = cfg.get("layer_types")
+    if isinstance(lt, list) and lt:
+        return [str(x) for x in lt[:n]] if n else [str(x) for x in lt]
+    iv = cfg.get("full_attention_interval")
+    if iv and n:
+        return [FULL if (l + 1) % int(iv) == 0 else LINEAR for l in range(n)]
+    return None
 
 
 def dense_layers(cfg: Mapping) -> frozenset[int]:

@@ -344,13 +344,16 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
 
+        # dtype=None：跟模型的运行精度（加载时的默认 dtype）。原来用 config.dtype（checkpoint 存的精度，
+        # Qwen3-Next 是 bf16），--dtype half 跑时这里的权重是 bf16、输入是 fp16，相乘被提升成 fp32，
+        # 接着 out_proj（fp16）就报「mat1 and mat2 … float != Half」—— Turing 卡只能 fp16，必须跟运行精度
         self.norm = RMSNormGated(
             self.head_v_dim,
             eps=self.layer_norm_epsilon,
             group_size=None,
             norm_before_gate=True,
             device=current_platform.current_device(),
-            dtype=config.dtype,
+            dtype=None,
         )
 
         self.out_proj = RowParallelLinear(
@@ -883,12 +886,12 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         self.layer_scale = getattr(config, "layer_scale", False)
         if self.layer_scale:
+            # 同上：跟模型的运行精度，而不是 checkpoint 存的精度
             self.attn_layer_scale = torch.nn.Parameter(
                 torch.zeros(
                     1,
                     1,
                     config.hidden_size,
-                    dtype=config.dtype,
                 ),
             )
             self.ffn_layer_scale = torch.nn.Parameter(
@@ -896,7 +899,6 @@ class Qwen3NextDecoderLayer(nn.Module):
                     1,
                     1,
                     config.hidden_size,
-                    dtype=config.dtype,
                 ),
             )
 
