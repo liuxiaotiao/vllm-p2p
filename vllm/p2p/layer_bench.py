@@ -800,6 +800,8 @@ def cmd_run(a) -> int:
     env = dict(os.environ)
     env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     env.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    for k, v in models.family_env(models.family_of(cfg).name).items():   # 与部署时同一套内核设置
+        env.setdefault(k, v)
     runs = []
     with tempfile.TemporaryDirectory(prefix="layer_bench_") as td:
         mdir = _prepare_model_dir(Path(a.model_dir), Path(td) / "model")
