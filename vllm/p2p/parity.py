@@ -451,9 +451,13 @@ def main(argv: list[str] | None = None) -> int:
         fl32 = max(c["max_lp_diff"] for c in f32)
         pt32 = max(c["max_lp_diff"] for c in p32)
         rep["ref_fp32"] = {"floor": f32, "partial": p32}
-        verdict = ("部分专家的偏差回到噪声底 → 之前的偏差来自 fp16 参考的舍入，vLLM 部分专家路径没问题"
-                   if pt32 <= 3 * fl32 + tol else
-                   "部分专家的偏差仍明显大于噪声底 → vLLM 部分专家路径与参考 local_topk 真有不同，要查代码")
+        if fl32 > 3 * fl + tol:
+            verdict = ("判断不了：vLLM（fp16）全装时离 fp32 参考就已经很远（这个小随机模型在 fp16 下很敏感），"
+                       "fp32 参考不比 fp16 参考更能说明问题")
+        elif pt32 <= 3 * fl32 + tol:
+            verdict = "部分专家的偏差回到噪声底 → 之前的偏差来自 fp16 参考的舍入，vLLM 部分专家路径没问题"
+        else:
+            verdict = "部分专家的偏差仍明显大于噪声底 → vLLM 部分专家路径与参考 local_topk 真有不同，要查代码"
         print(f"  [fp32 参考] 噪声底 {fl32:.4f}，部分专家 {pt32:.4f}（fp16 参考时 {fl:.4f} / {pt:.4f}）：{verdict}")
 
     # 4. A5 钩子：不改输出；记下的统计与参考实现自己数的一致
