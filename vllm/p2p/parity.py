@@ -215,7 +215,12 @@ def _run_vllm(ckpt: Path, dtype: str, overrides: dict | None, tokens: int, eager
 # 参考实现：p2p-framework 的 torch 执行层
 # --------------------------------------------------------------------------- #
 class _Ref:
-    def __init__(self, ckpt: Path, layer_experts_0b: dict[int, list[int]], device: str):
+    def __init__(self, ckpt: Path, layer_experts_0b: dict[int, list[int]], device: str,
+                 dtype: str | None = None):
+        """dtype：参考实现用的精度（None = 跟 checkpoint 的 torch_dtype，即与 vLLM 同精度；
+        "float32" = 用 fp32 当「更准的参考」，看偏差是出在 vLLM 那边还是 fp16 参考那边）。"""
+        import dataclasses
+
         import torch
 
         from p2pmoe.runtime.weights import KeyPlan, SelectiveLoader, WeightIndex
@@ -242,6 +247,8 @@ class _Ref:
                   for l in range(mc.n_layers)}
             keys = qwen_moe_keys(KeyPlan(layer_experts=le, with_embed=True, with_lm_head=True))
             Model = TorchSegmentModel
+        if dtype:
+            mc = dataclasses.replace(mc, dtype=dtype)
         tensors, rep = SelectiveLoader(WeightIndex(ckpt)).load(keys, device=device,
                                                               dtype=mc.torch_dtype)
         assert not rep.missing, rep.missing[:3]
@@ -324,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
                          "再默认 vllm-0.14.0 旁边的 p2p-framework/")
     ap.add_argument("--attention-backend", default="TRITON_ATTN",
                     help="与 layout.py 生成的通道同一后端；空串 = vLLM 自选")
+    ap.add_argument("--repeat", type=int, default=3,
+                    help="原生跑几次来量非确定性（≥2；抖动时有时无，多跑几次才量得到）")
+    ap.add_argument("--ref-fp32", action=argparse.BooleanOptionalAction, default=True,
+                    help="另用 fp32 的参考实现再比一遍（诊断：偏差出在 vLLM 还是 fp16 参考）")
     ap.add_argument("--tol", type=float, default=None,
                     help="logprob 绝对容差（默认 bf16 0.05、fp16 0.02）")
     a = ap.parse_args(argv)
@@ -360,8 +371,9 @@ def main(argv: list[str] | None = None) -> int:
         for f in stats_dir.glob("*.jsonl"):
             f.unlink()
     runs = {}
-    for name, ov in (("stock", None), ("stock-again", None), ("partial-full", full_ov),
-                     ("partial-sub", part_ov), ("partial-stats", stats_ov)):
+    stock_names = ["stock"] + [f"stock-{i}" for i in range(2, max(2, a.repeat) + 1)]
+    for name, ov in ([(n, None) for n in stock_names]
+                     + [("partial-full", full_ov), ("partial-sub", part_ov), ("partial-stats", stats_ov)]):
         print(f"  vLLM {name} …", flush=True)
         runs[name] = _run_vllm(ckpt, a.dtype, ov, a.tokens, a.eager, wd / f"{name}.json",
                                stats_dir if name == "partial-stats" else None)
@@ -369,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
 
     ref_full = _Ref(ckpt, {}, a.device)
     ref_part = _Ref(ckpt, PARTIAL, a.device)
+    ref32 = (_Ref(ckpt, {}, a.device, "float32"), _Ref(ckpt, PARTIAL, a.device, "float32")) \
+        if a.ref_fp32 else None
 
     checks: list[tuple[str, bool, str]] = []
     rep: dict = {"dtype": a.dtype, "tol": tol, "prompts": []}
@@ -381,11 +395,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # 0. 同一配置跑两次的差（非确定性的底）：有的内核（如 Qwen3-Next 的 Gated DeltaNet）每次跑数值
     #    不完全一样；「应当逐位相同」的检查以它为容差，否则这些检查量到的只是跑与跑之间的抖动
-    rr = _maxdiff(runs["stock"], runs["stock-again"])
-    rep["run_to_run"] = rr
+    rrs = [_maxdiff(runs["stock"], runs[n]) for n in stock_names[1:]]
+    rr = max(rrs)
+    rep["run_to_run"] = rrs
     tol_same = max(1e-5, 2 * rr) if math.isfinite(rr) else 1e-5
-    print(f"  原生跑两次的差（非确定性的底）：max |Δlogprob| = {rr:.2e}"
-          + ("（确定）" if rr <= 1e-5 else "（不确定 —— 下面「应当相同」的检查容差放到它的 2 倍）"))
+    print(f"  原生跑 {len(stock_names)} 次、与第 1 次的差（非确定性的底）："
+          + "，".join(f"{x:.2e}" for x in rrs)
+          + ("（确定）" if rr <= 1e-5 else "（不确定 —— 下面「应当相同」的检查容差放到最大值的 2 倍）"))
 
     # 1. 部分专家模型全装 ≡ 原生
     d_pf = _maxdiff(runs["stock"], runs["partial-full"])
@@ -422,6 +438,24 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(("top-5 重合", min(c["top5_overlap"] for c in part) >= 0.8,
                    f"最低 {min(c['top5_overlap'] for c in part):.0%}"))
 
+    # 诊断（不计入通过与否）：换 fp32 的参考再比一遍。部分专家的偏差若随之回到噪声底，说明是 fp16
+    # 参考自己的舍入；若仍明显大于噪声底，说明 vLLM 的部分专家路径与参考的 local_topk 真有不同
+    if ref32 is not None:
+        f32, p32 = [], []
+        for i, p in enumerate(PROMPTS):
+            st, pp = runs["stock"]["prompts"][i], runs["partial-sub"]["prompts"][i]
+            f32.append(_cmp_steps(st["steps"], ref32[0].teacher_forced(p, st["tokens"])))
+            p32.append(_cmp_steps(pp["steps"], ref32[1].teacher_forced(p, pp["tokens"])))
+            print(f"  [fp32 参考] prompt{i}  噪声底 max|Δ|={f32[-1]['max_lp_diff']:.4f}"
+                  f"  部分专家 max|Δ|={p32[-1]['max_lp_diff']:.4f}  top5 重合 {p32[-1]['top5_overlap']:.0%}")
+        fl32 = max(c["max_lp_diff"] for c in f32)
+        pt32 = max(c["max_lp_diff"] for c in p32)
+        rep["ref_fp32"] = {"floor": f32, "partial": p32}
+        verdict = ("部分专家的偏差回到噪声底 → 之前的偏差来自 fp16 参考的舍入，vLLM 部分专家路径没问题"
+                   if pt32 <= 3 * fl32 + tol else
+                   "部分专家的偏差仍明显大于噪声底 → vLLM 部分专家路径与参考 local_topk 真有不同，要查代码")
+        print(f"  [fp32 参考] 噪声底 {fl32:.4f}，部分专家 {pt32:.4f}（fp16 参考时 {fl:.4f} / {pt:.4f}）：{verdict}")
+
     # 4. A5 钩子：不改输出；记下的统计与参考实现自己数的一致
     d_hook = _maxdiff(runs["partial-sub"], runs["partial-stats"])
     checks.append(("开统计钩子不改输出（≡ partial-sub）", d_hook <= tol_same,
@@ -443,10 +477,12 @@ def main(argv: list[str] | None = None) -> int:
         eq = tot = 0
         dm = []
         l1 = sel = 0                                   # 与参考差了多少次选择 / 总共多少次选择
+        l1_32 = 0                                      # 同上，与 fp32 参考比（诊断用）
         for i, p in enumerate(PROMPTS):
             gen = runs["partial-stats"]["prompts"][i]["tokens"]
             seen = list(p) + list(gen[:-1])          # 最后一个生成的 token 没有再进模型
             lay, miss, ntl = ref_part.stats(seen, (b0, b1))
+            lay32 = ref32[1].stats(seen, (b0, b1))[0] if ref32 is not None else None
             r = recs[f"p{i}"]
             hook_miss = r["prefill"]["miss_token_layer"] + r["decode"]["miss_token_layer"]
             hook_ntl = r["prefill"]["n_token_layer"] + r["decode"]["n_token_layer"]
@@ -458,12 +494,18 @@ def main(argv: list[str] | None = None) -> int:
                 l1 += int(np.abs(np.asarray(h.count, dtype=np.int64)
                                  - np.asarray(lay[l0b + 1].count, dtype=np.int64)).sum()) // 2
                 sel += int(np.asarray(lay[l0b + 1].count).sum())
+                if lay32 is not None:
+                    l1_32 += int(np.abs(np.asarray(h.count, dtype=np.int64)
+                                        - np.asarray(lay32[l0b + 1].count, dtype=np.int64)).sum()) // 2
             if hook_ntl != ntl or r["n_seen"] != len(seen):
                 dm.append(1.0)
         body_ok = eq >= 0.9 * tot or (rr > 1e-5 and l1 <= 0.15 * max(sel, 1))
         checks.append(("钩子的 body 逐层计数 = 参考实现", body_ok,
                        f"{eq}/{tot} 层完全相同；不同的合计 {l1}/{sel} 次选择换了专家（{l1 / max(sel, 1):.2%}）"
                        f"（随机权重上 fp 舍入偶尔会让并列的 top-k 换位）"))
+        if ref32 is not None:
+            print(f"  [fp32 参考] 钩子计数与 fp32 参考：{l1_32}/{sel} 次选择换了专家（{l1_32 / max(sel, 1):.2%}；"
+                  f"与 fp16 参考 {l1 / max(sel, 1):.2%}）")
         checks.append(("钩子的 miss = 参考实现", max(dm) <= 0.02,
                        f"max |Δmiss 率| = {max(dm):.4f}"))
 
