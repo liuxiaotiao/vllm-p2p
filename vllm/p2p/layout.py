@@ -557,6 +557,7 @@ def serve_commands(
     prefix_caching: bool = False,
     max_num_seqs: int | None = None,
     extra: Sequence[str] = (),
+    env_extra: Mapping[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """逐节点的启动命令 → [(节点, 命令)]，按 node_rank 排。
 
@@ -598,7 +599,8 @@ def serve_commands(
         else:
             args += ["--headless"]
         cmd = " ".join(shlex.quote(a) for a in args)
-        env = f"VLLM_PP_LAYER_PARTITION={ch.partition_env}"
+        env = " ".join([f"VLLM_PP_LAYER_PARTITION={ch.partition_env}"]
+                       + [f"{k}={shlex.quote(str(v))}" for k, v in (env_extra or {}).items()])
         cmd = f'{env} {cmd} --hf-overrides "$(cat {shlex.quote(overrides_path)})"'
         out.append((v, cmd))
     return out
@@ -852,7 +854,8 @@ def main(argv: list[str] | None = None) -> int:
                                   prefix_caching=args.prefix_caching,
                                   max_num_seqs=mns.get(ch.name, args.max_num_seqs),
                                   extra=(["--max-num-batched-tokens", str(args.max_num_batched_tokens)]
-                                         if args.max_num_batched_tokens else []))
+                                         if args.max_num_batched_tokens else []),
+                                  env_extra=_models.family_env(fam.name))
             if args.step_trace:
                 # 步级记录（vllm/p2p/steptrace.py）：EngineCore 在 node_rank 0 上，写 <目录>/<通道>.jsonl
                 path = f"{args.step_trace.rstrip('/')}/{ch.name}.jsonl"

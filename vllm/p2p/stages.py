@@ -90,6 +90,11 @@ def agent_command(*, python: str, name: str, model_dir: str, role: str, layers: 
     cmd = " ".join(shlex.quote(a) for a in args)
     if partition and len(nodes) > 1:
         cmd = f"VLLM_PP_LAYER_PARTITION={','.join(str(int(x)) for x in partition)} {cmd}"
+    from vllm.p2p import models as _models
+    fam = _models.family_by_arch(((overrides or {}).get("architectures") or [None])[0])
+    fenv = _models.family_env(fam.name if fam else None)
+    if fenv:
+        cmd = " ".join(f"{k}={shlex.quote(v)}" for k, v in fenv.items()) + " " + cmd
     # --hf-overrides 放最后（launch.venv_of / _flag 按它切）；内联 JSON
     return f"{cmd} --hf-overrides {shlex.quote(json.dumps(overrides, separators=(',', ':')))}"
 

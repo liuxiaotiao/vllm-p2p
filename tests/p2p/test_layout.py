@@ -497,3 +497,20 @@ def test_resolve_hosts_relative_to_plan(tmp_path, monkeypatch):
     assert resolve_hosts(str(h), plan) == h
     with pytest.raises(LayoutError):
         resolve_hosts("task/nope.txt", plan)
+
+
+def test_qwen3_next_commands_carry_family_env() -> None:
+    """Qwen3-Next 的启动命令自带三个环境变量（第一条请求要编译 + autotune 线性注意力内核）。"""
+    from vllm.p2p import models
+    from vllm.p2p import stages as S
+    env = models.family_env("qwen3_next")
+    assert env["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"] == "3600" and env["FLA_GDN_FIX_BT"] == "1"
+    assert models.family_env("glm4_moe_lite") == {} and models.family_by_arch("Qwen3NextForCausalLM").name == "qwen3_next"
+    kw = dict(python="py", name="back-a-0", model_dir="/w", role="back", layers=[3, 48], task="a",
+              nodes=["N01", "N02"], rank=0, master="10.0.0.1", master_port=29500, partition=[20, 25],
+              dtype="half", max_model_len=4096, gpu_mem=0.9, max_num_seqs=4, attention_backend="TRITON_ATTN",
+              port=8000)
+    nxt = S.agent_command(overrides={"architectures": ["Qwen3NextPartialForCausalLM"]}, **kw)
+    glm = S.agent_command(overrides={"architectures": ["Glm4MoeLitePartialForCausalLM"]}, **kw)
+    assert nxt.startswith("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600 TRITON_CACHE_AUTOTUNING=1 FLA_GDN_FIX_BT=1 ")
+    assert "VLLM_PP_LAYER_PARTITION=20,25" in nxt and "FLA_GDN_FIX_BT" not in glm

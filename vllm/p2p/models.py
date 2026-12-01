@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = ["Family", "FAMILIES", "family_of", "family_by_name", "family_by_shape", "load_config",
-           "n_experts_of", "top_k_of", "dense_layers", "layer_types", "LINEAR", "FULL", "DEFAULT_FAMILY", "KNOWN_SHAPES"]
+           "n_experts_of", "top_k_of", "dense_layers", "layer_types", "LINEAR", "FULL", "family_env", "family_by_arch", "DEFAULT_FAMILY", "KNOWN_SHAPES"]
 
 
 @dataclass(frozen=True)
@@ -109,6 +109,29 @@ def top_k_of(cfg: Mapping) -> int:
 
 
 LINEAR, FULL = "linear_attention", "full_attention"
+
+# 各模型族起引擎时要带的环境变量（layout.py / stages.py 生成命令时加在前面）。
+# Qwen3-Next：线性注意力（Gated DeltaNet）在 profile_run 里不跑（metadata 为空直接返回），它的 FLA Triton
+# 内核要到第一条真实请求才编译 + autotune —— 12 级流水线上一级接一级，第一条请求十几分钟，超过 vLLM 默认
+# 300 s 的 execute_model 超时，引擎就自杀了（N01 报 "RPC call to execute_model timed out"）。所以：
+#   VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600  给第一条请求留够时间；
+#   TRITON_CACHE_AUTOTUNING=1                autotune 的结果写盘，下次起引擎直接用（编译产物本来就缓存）；
+#   FLA_GDN_FIX_BT=1                         chunk 块长固定 64，不随 prompt 长短再多 autotune 几档。
+FAMILY_ENV: dict[str, dict[str, str]] = {
+    "qwen3_next": {"VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "3600", "TRITON_CACHE_AUTOTUNING": "1",
+                   "FLA_GDN_FIX_BT": "1"},
+}
+
+
+def family_env(name: str | None) -> dict[str, str]:
+    return dict(FAMILY_ENV.get(str(name or ""), {}))
+
+
+def family_by_arch(arch: str | None) -> "Family | None":
+    for f in FAMILIES.values():
+        if arch in (f.arch, f.stock_arch):
+            return f
+    return None
 
 
 def layer_types(cfg: Mapping) -> list[str] | None:

@@ -498,6 +498,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", action="append", default=[], metavar="K=V",
                     help="额外环境变量，如 NCCL_SOCKET_IFNAME=eth0（多网卡时 NCCL 选错网卡会卡在初始化）")
     ap.add_argument("--wait", type=float, default=900, help="start 后等 API 就绪的秒数（0 = 不等）")
+    ap.add_argument("--smoke-timeout", type=float, default=120,
+                    help="smoke 每条请求最多等几秒（Qwen3-Next 起好后的第一条要编译 + autotune，给 1800）")
     ap.add_argument("-n", type=int, default=40, help="logs 显示的行数")
     ap.add_argument("--force", action="store_true",
                     help="start 时卡上已有别的进程占显存也照样起（如 N01 与识别服务同卡）")
@@ -534,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
             rc |= cmd_gpu(c, a.user)
         elif a.action == "smoke":
             print(f"== 试跑 {c['name']}（{c['api']}）")
-            rc |= cmd_smoke(c)
+            rc |= cmd_smoke(c, timeout=a.smoke_timeout)
         else:
             print(f"== 停止 {c['name']}")
             rc |= cmd_stop(c, a.user)
