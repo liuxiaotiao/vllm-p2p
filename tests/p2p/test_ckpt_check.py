@@ -57,3 +57,22 @@ def test_empty_reference_scope_is_an_error(tmp_path, capsys):
     assert K.main(["--test", str(test), "--ref", str(ref), "--channels", str(cj), "--node", "B"]) == 1
     out = capsys.readouterr().out
     assert "层 0；" in out and "每层专家数 [1]" in out and "不是完整 checkpoint" in out
+
+
+def test_hash_and_cross_check(tmp_path, capsys):
+    good = {"model.layers.0.a": torch.ones(2, dtype=torch.float16), "lm_head.weight": torch.ones(3, dtype=torch.bfloat16)}
+    r1 = _ckpt(tmp_path / "r1", {"model.layers.0.a": torch.ones(2, dtype=torch.float16)})
+    r2 = _ckpt(tmp_path / "r2", {"lm_head.weight": torch.ones(3, dtype=torch.bfloat16)})
+    t_ok = _ckpt(tmp_path / "t1", good)
+    t_bad = _ckpt(tmp_path / "t2", {"model.layers.0.a": torch.tensor([1.0, float("inf")], dtype=torch.float16),
+                                     "lm_head.weight": torch.tensor([1.0, float("nan"), 1.0], dtype=torch.bfloat16),
+                                     "model.layers.9.b": torch.ones(1)})
+    h = {n: K.tensor_hashes(d) for n, d in (("R1", r1), ("R2", r2), ("T1", t_ok), ("T2", t_bad))}
+    assert h["T2"]["model.layers.0.a"]["nonfinite"] == 1 and h["T2"]["lm_head.weight"]["nonfinite"] == 1
+    assert K.cross_check({"T1": h["T1"]}, {"R1": h["R1"], "R2": h["R2"]}) == 0
+    assert K.cross_check({"T2": h["T2"]}, {"R1": h["R1"], "R2": h["R2"]}) == 1
+    out = capsys.readouterr().out
+    assert "不同 2" in out and "参考里没有 1" in out and "含 NaN/Inf 2" in out
+    f = tmp_path / "h.json"
+    assert K.main(["hash", str(t_ok), "--out", str(f)]) == 0
+    assert K.main(["cross", "--test", f"T1={f}", "--ref", f"T1={f}"]) == 0

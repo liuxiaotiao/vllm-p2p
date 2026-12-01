@@ -17,6 +17,12 @@
         --channels /home/ubuntu/vllm-p2p/p2p_channels_glm47_petals/channels.json --node N10
 
 不给 --channels / --node 时比被测目录里**所有**的权重（不查缺失）。退出码：0 = 没问题，1 = 有问题。
+
+各节点上的「完整」checkpoint 其实常常只放了某个方案需要的那几层，单台比不全。这时用跨节点核对：
+每台只算哈希（``hash``，标准库 + numpy，不用 torch），拿回控制机后合起来比（``cross``）：
+
+    python3 ckpt_check.py hash /home/ubuntu/p2p-framework/weights-glm47-petals --out /tmp/h_petals.json   # 每台
+    python3 ckpt_check.py cross --test N06=h_petals_N06.json … --ref N01=h_ref_N01.json …              # 控制机
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Sequence
 
 _LAYER = re.compile(r"^model\.layers\.(\d+)\.")
 
@@ -139,7 +145,124 @@ def compare(test_dir: Path, ref_dir: Path, keys: Iterable[str], tmap: Mapping[st
     return res
 
 
+# --------------------------------------------------------------------------- #
+# 跨节点核对：每台把自己目录里每个权重的哈希（原始字节）与 NaN/Inf 个数写成小 JSON，拿回控制机合起来比。
+# 各节点上的完整 checkpoint 往往只放了一部分层，单台比不全；把所有节点的参考合起来就覆盖全部层。
+# 只用标准库 + numpy（不用 torch），直接读 safetensors 字节。
+# --------------------------------------------------------------------------- #
+_NONFINITE_MASK = {"F16": 0x7C00, "BF16": 0x7F80}
+
+
+def _nonfinite(buf: bytes, dtype: str) -> int:
+    import numpy as np
+    if dtype in _NONFINITE_MASK:
+        m = _NONFINITE_MASK[dtype]
+        u = np.frombuffer(buf, dtype=np.uint16)
+        return int(np.count_nonzero((u & m) == m))
+    if dtype == "F32":
+        return int(np.count_nonzero(~np.isfinite(np.frombuffer(buf, dtype=np.float32))))
+    return 0
+
+
+def tensor_hashes(d: Path) -> dict[str, dict]:
+    """目录里每个 safetensors 张量 → {"sha1", "dtype", "shape", "nonfinite"}。"""
+    import hashlib
+    import struct
+    out: dict[str, dict] = {}
+    for f in sorted(d.glob("*.safetensors")):
+        with open(f, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            head = json.loads(fh.read(n))
+            base = 8 + n
+            for k, v in sorted(head.items(), key=lambda kv: (kv[1].get("data_offsets") or [0])[0]
+                               if isinstance(kv[1], dict) else -1):
+                if k == "__metadata__":
+                    continue
+                a, b = v["data_offsets"]
+                fh.seek(base + a)
+                buf = fh.read(b - a)
+                out[k] = {"sha1": hashlib.sha1(buf).hexdigest(), "dtype": v["dtype"], "shape": v["shape"],
+                          "nonfinite": _nonfinite(buf, v["dtype"])}
+    return out
+
+
+def cross_check(test: Mapping[str, Mapping[str, Mapping]], ref: Mapping[str, Mapping[str, Mapping]],
+                max_report: int = 12) -> int:
+    """test / ref：{节点: tensor_hashes}。被测的每个权重，拿任意一台参考里同名的比。"""
+    refs: dict[str, dict] = {}
+    for node, hs in ref.items():
+        for k, v in hs.items():
+            refs.setdefault(k, {}).setdefault(v["sha1"], []).append(node)
+    rc = 0
+    tot = {"same": 0, "differ": 0, "noref": 0, "nan": 0}
+    for node in sorted(test):
+        hs = test[node]
+        differ, noref, nan, same = [], [], [], 0
+        for k, v in sorted(hs.items()):
+            if v.get("nonfinite"):
+                nan.append((k, v["nonfinite"]))
+            r = refs.get(k)
+            if not r:
+                noref.append(k)
+            elif v["sha1"] in r:
+                same += 1
+            else:
+                differ.append((k, sorted({n for ns in r.values() for n in ns})))
+        layers = sorted({int(m.group(1)) for k in hs for m in [_LAYER.match(k)] if m})
+        flag = "✗" if (differ or nan) else "✓"
+        print(f"{flag} {node}：{len(hs)} 个权重（层 {_ranges(layers)}），与参考逐字节相同 {same}，"
+              f"不同 {len(differ)}，参考里没有 {len(noref)}，含 NaN/Inf {len(nan)}")
+        for k, ns in differ[:max_report]:
+            print(f"    不同：{k}（参考在 {','.join(ns)}）")
+        for k, c in nan[:max_report]:
+            print(f"    NaN/Inf：{k}：{c} 个")
+        if noref:
+            print(f"    参考里没有：{noref[0]} 等 {len(noref)} 个" if len(noref) > 1 else f"    参考里没有：{noref[0]}")
+        rc |= 1 if (differ or nan) else 0
+        tot["same"] += same
+        tot["differ"] += len(differ)
+        tot["noref"] += len(noref)
+        tot["nan"] += len(nan)
+    # 参考里有没有自相矛盾（同名权重在不同节点上不一样）
+    bad_ref = {k: v for k, v in refs.items() if len(v) > 1}
+    if bad_ref:
+        print(f"⚠ 参考自己就不一致：{len(bad_ref)} 个权重在不同节点上哈希不同，如 {next(iter(bad_ref))}")
+    print(f"合计：相同 {tot['same']}，不同 {tot['differ']}，参考里没有 {tot['noref']}，含 NaN/Inf {tot['nan']}")
+    return rc
+
+
+def main_hash(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(prog="ckpt_check.py hash", description="把一个目录里每个权重的哈希写成 JSON")
+    ap.add_argument("dir", type=Path)
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args(argv)
+    hs = tensor_hashes(a.dir)
+    a.out.write_text(json.dumps(hs), encoding="utf-8")
+    print(f"{a.dir}：{len(hs)} 个权重 → {a.out}")
+    return 0
+
+
+def main_cross(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(prog="ckpt_check.py cross", description="合起来比：被测各节点 vs 所有节点的参考")
+    ap.add_argument("--test", nargs="+", required=True, metavar="节点=哈希.json")
+    ap.add_argument("--ref", nargs="+", required=True, metavar="节点=哈希.json")
+    a = ap.parse_args(argv)
+
+    def load(specs):
+        out = {}
+        for sp in specs:
+            n, _, f = sp.partition("=")
+            out[n] = json.loads(Path(f).read_text(encoding="utf-8"))
+        return out
+    return cross_check(load(a.test), load(a.ref))
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "hash":
+        return main_hash(argv[1:])
+    if argv and argv[0] == "cross":
+        return main_cross(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--test", required=True, type=Path, help="要核对的 checkpoint 目录")
