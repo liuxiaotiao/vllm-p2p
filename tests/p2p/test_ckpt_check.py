@@ -47,3 +47,13 @@ def test_degenerate_output():
     assert L.degenerate("   ") is not None
     assert L.degenerate("x y", [5] * 9 + [6]) is not None
     assert L.degenerate(" Paris. It is the largest city", list(range(10))) is None
+
+
+def test_empty_reference_scope_is_an_error(tmp_path, capsys):
+    ref = _ckpt(tmp_path / "ref", {"model.layers.0.mlp.experts.3.w": torch.ones(2)})
+    test = _ckpt(tmp_path / "test", {"model.layers.5.mlp.w": torch.ones(2)})
+    cj = tmp_path / "c.json"
+    cj.write_text(json.dumps({"channels": [{"name": "x", "stages": [{"node": "B", "layers": [5, 6]}]}]}))
+    assert K.main(["--test", str(test), "--ref", str(ref), "--channels", str(cj), "--node", "B"]) == 1
+    out = capsys.readouterr().out
+    assert "层 0；" in out and "每层专家数 [1]" in out and "不是完整 checkpoint" in out

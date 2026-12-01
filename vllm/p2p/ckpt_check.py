@@ -47,6 +47,36 @@ def weight_map(d: Path) -> dict[str, str]:
     return out
 
 
+def _ranges(xs: Iterable[int]) -> str:
+    xs = sorted(set(xs))
+    out, i = [], 0
+    while i < len(xs):
+        j = i
+        while j + 1 < len(xs) and xs[j + 1] == xs[j] + 1:
+            j += 1
+        out.append(str(xs[i]) if i == j else f"{xs[i]}..{xs[j]}")
+        i = j + 1
+    return ",".join(out) or "无"
+
+
+def inventory(d: Path, wmap: Mapping[str, str]) -> str:
+    """一个 checkpoint 目录里有什么：多少个权重 / 文件、哪些层、有没有 embed / norm / lm_head、各层专家数。"""
+    layers: dict[int, set] = {}
+    for k in wmap:
+        m = _LAYER.match(k)
+        if m:
+            e = re.search(r"\.experts\.(\d+)\.", k)
+            layers.setdefault(int(m.group(1)), set()).update([int(e.group(1))] if e else [])
+    ne = sorted({len(v) for v in layers.values()})
+    has = [n for n, pre in (("embed", "model.embed_tokens."), ("norm", "model.norm."), ("lm_head", "lm_head."))
+           if any(k.startswith(pre) for k in wmap)]
+    files = sorted(set(wmap.values()))
+    size = sum((d / f).stat().st_size for f in files if (d / f).is_file()) / 2**30
+    idx = "有" if (d / "model.safetensors.index.json").is_file() else "无"
+    return (f"{d}：{len(wmap)} 个权重、{len(files)} 个文件（{size:.1f} GiB，index {idx}）；层 {_ranges(layers)}；"
+            f"{'、'.join(has) or '无 embed/norm/lm_head'}；每层专家数 {ne if ne else '—'}")
+
+
 def node_scope(channels: Mapping, node: str) -> tuple[str, int, int, bool, bool]:
     """channels.json + 节点 → (通道, 0-based 起层, 止层(不含), 是否第一级, 是否最后一级)。"""
     for ch in channels.get("channels") or []:
@@ -120,10 +150,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     tmap, rmap = weight_map(a.test), weight_map(a.ref)
+    print("被测  " + inventory(a.test, tmap))
+    print("参考  " + inventory(a.ref, rmap))
     if a.channels and a.node:
         ch, lo, hi, first, last = node_scope(json.loads(a.channels.read_text(encoding="utf-8")), a.node)
         want = expected_keys(rmap, lo, hi, first, last)
         missing = [k for k in want if k not in tmap]
+        if not want:                                      # 参考里连这台该有的都没有 → 参考本身就不完整
+            print(f"✗ 参考 {a.ref} 里没有 {a.node} 负责的层（{lo}..{hi - 1}）—— 它不是完整 checkpoint，换一份完整的当参考")
+            return 1
         scope = (f"{a.node}（{ch}，层 {lo}..{hi - 1}（0-based）"
                  + ("，含 embed" if first else "") + ("，含 norm + lm_head" if last else "") + "）")
     else:
