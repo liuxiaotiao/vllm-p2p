@@ -431,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         b0, b1 = (int(x) for x in STATS_BODY.split(":"))
         eq = tot = 0
         dm = []
+        l1 = sel = 0                                   # 与参考差了多少次选择 / 总共多少次选择
         for i, p in enumerate(PROMPTS):
             gen = runs["partial-stats"]["prompts"][i]["tokens"]
             seen = list(p) + list(gen[:-1])          # 最后一个生成的 token 没有再进模型
@@ -443,10 +444,14 @@ def main(argv: list[str] | None = None) -> int:
                 h = LayerStat.from_wire(r["lr_layers"][str(l0b + 1)])
                 tot += 1
                 eq += bool(np.array_equal(h.count, lay[l0b + 1].count))
+                l1 += int(np.abs(np.asarray(h.count, dtype=np.int64)
+                                 - np.asarray(lay[l0b + 1].count, dtype=np.int64)).sum()) // 2
+                sel += int(np.asarray(lay[l0b + 1].count).sum())
             if hook_ntl != ntl or r["n_seen"] != len(seen):
                 dm.append(1.0)
         checks.append(("钩子的 body 逐层计数 = 参考实现", eq >= 0.9 * tot,
-                       f"{eq}/{tot} 层完全相同（随机权重上 fp 舍入偶尔会让并列的 top-k 换位）"))
+                       f"{eq}/{tot} 层完全相同；不同的合计 {l1}/{sel} 次选择换了专家（{l1 / max(sel, 1):.2%}）"
+                       f"（随机权重上 fp 舍入偶尔会让并列的 top-k 换位）"))
         checks.append(("钩子的 miss = 参考实现", max(dm) <= 0.02,
                        f"max |Δmiss 率| = {max(dm):.4f}"))
 
