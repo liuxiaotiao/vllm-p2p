@@ -403,8 +403,8 @@ def simulate(stages: Mapping, real: Mapping, model: Model, node_gpu: Mapping[str
     rows_in = sorted(real.get("requests") or [], key=lambda r: _req_index(r.get("req")))
     if not rows_in:
         raise SystemExit("回放文件里没有 requests")
-    if not caps:
-        caps = {"None": len(backs)}
+    if not caps:                                             # 不是满载：bench --inflight N 的全局闭环
+        caps = {"None": int((real.get("run") or {}).get("inflight") or 0) or len(backs)}
     target = sum(caps.values())
     # 每个后段 / 流水线的槽位数
     if by_task:

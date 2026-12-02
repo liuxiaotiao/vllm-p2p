@@ -85,6 +85,17 @@ def test_simulate_slots_run_one_after_another():
     assert doc["numsim"]["engines"]["back-a-0"]["experts_mean"] == [40.0, 64.0]
 
 
+def test_simulate_global_inflight_from_replay():
+    """bench --inflight 1（不满载）：整个系统同一时刻只有 1 条，两个后段也是一条接一条。"""
+    reqs = [{"req": f"req{i}", "case_id": f"{u}{i}", "true_task": u, "task": u, "channel": f"back-{u}-0",
+             "n_prompt": 50, "n_generated": 20, "correct": True} for i, u in enumerate("abab")]
+    doc = N.simulate(STAGES, {"requests": reqs, "run": {"inflight": 1}}, _model(), GPU)
+    iv = sorted((r["t_submit_s"], r["t_done_s"]) for r in doc["requests"])
+    assert all(iv[i + 1][0] >= iv[i][1] - 1e-9 for i in range(3))
+    doc2 = N.simulate(STAGES, {"requests": reqs, "run": {}}, _model(), GPU)         # 没记 → 后段数（老行为）
+    assert sum(1 for r in doc2["requests"] if r["t_submit_s"] == 0.0) == 2
+
+
 def test_prefill_uses_measured_prefill_overhead():
     perf = _perf()
     for g in perf.values():

@@ -910,10 +910,14 @@ def task_caps_of(real: Mapping | None, loop: str = "auto") -> dict[str, int] | N
 
 
 def global_inflight_of(real: Mapping | None) -> int:
-    """真机是 bench --saturate 全局闭环跑的（gateway any 模式的整条流水线就是这样）→ 它的总在途；否则 0。"""
-    sat = ((real or {}).get("run") or {}).get("saturate") or {}
+    """真机的全局闭环总在途：bench --saturate（全局）→ 槽位之和；不是满载、也没按前段闭环
+    （bench --inflight N，比如整个系统只放 1 条）→ 它记的 inflight；按类满载或按前段闭环 → 0（另有处理）。"""
+    run = (real or {}).get("run") or {}
+    sat = run.get("saturate") or {}
     if sat.get("by") == "global":
         return int(sum(int(v) for v in (sat.get("caps") or {}).values()) or 0)
+    if not sat and not run.get("per_front"):
+        return int(run.get("inflight") or 0)
     return 0
 
 

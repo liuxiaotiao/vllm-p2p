@@ -828,6 +828,9 @@ def test_global_inflight_from_saturate():
     assert S.global_inflight_of({"run": {"saturate": {"by": "global", "caps": {"None": 4}}}}) == 4
     assert S.global_inflight_of({"run": {"saturate": {"by": "task", "caps": {"gsm8k": 2}}}}) == 0
     assert S.global_inflight_of(None) == 0
+    # bench --inflight 1（不满载）：整个系统只放 1 条 —— 回放也得是 1 条，不能按后段数放 2 条
+    assert S.global_inflight_of({"run": {"inflight": 1}}) == 1
+    assert S.global_inflight_of({"run": {"inflight": 3, "per_front": 2}}) == 0
 
 
 def test_front_prefill_by_arch_and_joint_fit_scoring():
