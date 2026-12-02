@@ -45,14 +45,18 @@ def _flag(cmd: str, name: str, default: str | None = None) -> str | None:
 
 
 def _venv(cmd: str) -> str:
+    prog = None
     for tok in shlex.split(cmd.split(" --hf-overrides ", 1)[0]):
         if "=" in tok and not tok.startswith("/"):
             continue
+        prog = tok
         for exe in ("/bin/vllm", "/bin/python", "/bin/python3"):
             if tok.endswith(exe):
                 return tok[: -len(exe)]
         break
-    raise ValueError(f"认不出命令里的 venv：{cmd[:120]}")
+    raise ValueError(
+        f"认不出命令里的 venv：程序是 {prog!r}，要绝对路径的 <venv>/bin/vllm —— "
+        f"layout.py 生成 channels.json 时加 --vllm-bin /home/ubuntu/venvs/vllm-p2p/bin/vllm")
 
 
 def agent_command(*, python: str, name: str, model_dir: str, role: str, layers: Sequence[int],
