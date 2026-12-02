@@ -1075,6 +1075,147 @@ def theory_summary(agg: Mapping, caps: Mapping[str, float], ref: str) -> dict:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# 给规划器的平滑表：实测有噪声（尤其 Turing、prefill、batch>1），规划时不该被单点抖动带偏
+# --------------------------------------------------------------------------- #
+def _nnls_small(X: Sequence[Sequence[float]], y: Sequence[float]) -> list[float]:
+    """几列的非负最小二乘（正规方程 + 去掉为负的列重解）；第 0 列（截距）也要求非负。"""
+    k = len(X[0])
+    active = list(range(k))
+    coef = [0.0] * k
+    while active:
+        A = [[sum(r[i] * r[j] for r in X) for j in active] for i in active]
+        b = [sum(r[i] * t for r, t in zip(X, y)) for i in active]
+        sol = _solve(A, b)
+        if sol is None:
+            active = active[:-1]
+            continue
+        if min(sol) >= 0:
+            coef = [0.0] * k
+            for j, v in zip(active, sol):
+                coef[j] = v
+            return coef
+        active.remove(min(zip(sol, active))[1])
+    return coef
+
+
+def _fit_table(points: Sequence[tuple[Sequence[float], float]]) -> tuple[list[float], float]:
+    X = [f for f, _ in points]
+    y = [t for _, t in points]
+    c = _nnls_small(X, y)
+    pred = [sum(a * b for a, b in zip(c, f)) for f in X]
+    rms = (sum((a - b) ** 2 for a, b in zip(pred, y)) / max(len(y), 1)) ** 0.5
+    return c, rms
+
+
+def smooth_decode(dec: Mapping, *, ctx_dependent: bool) -> tuple[dict, dict]:
+    """decode[E][C][B] → 平滑后的同格式表。每个 batch 拟合 t = a + b·(E/512) + c·(C/1024)（系数非负；
+    不随上下文变的层 —— 线性注意力 —— 不要 c）；再保证 batch 越大不越快。返回 (表, {B: 均方根残差})。"""
+    Es = sorted({int(e) for e in dec})
+    Cs = sorted({int(c) for e in dec for c in dec[e]})
+    Bs = sorted({int(b) for e in dec for c in dec[e] for b in dec[e][c]})
+    out: dict = {str(e): {str(c): {} for c in Cs} for e in Es}
+    rms: dict = {}
+    for b in Bs:
+        pts = []
+        for e in Es:
+            for c in Cs:
+                v = ((dec.get(str(e)) or {}).get(str(c)) or {}).get(str(b))
+                if v is not None:
+                    f = [1.0, e / 512] + ([c / 1024] if ctx_dependent else [])
+                    pts.append((f, float(v)))
+        if len(pts) < 3:
+            continue
+        coef, r = _fit_table(pts)
+        rms[str(b)] = round(r, 4)
+        for e in Es:
+            for c in Cs:
+                f = [1.0, e / 512] + ([c / 1024] if ctx_dependent else [])
+                out[str(e)][str(c)][str(b)] = round(sum(a * x for a, x in zip(coef, f)), 4)
+    for e in Es:                                       # batch 越大，一步不越快
+        for c in Cs:
+            row = out[str(e)][str(c)]
+            prev = 0.0
+            for b in Bs:
+                if str(b) in row:
+                    row[str(b)] = prev = max(row[str(b)], prev)
+    return out, rms
+
+
+def smooth_prefill(pf: Mapping) -> tuple[dict, float]:
+    """prefill[E][P] → 拟合 t = a + d·(E/512) + b·(P/1024) + c·(P/1024)(E/512)（非负）。"""
+    def feat(e, p):
+        x, y = int(p) / 1024, int(e) / 512
+        return [1.0, y, x, x * y]
+    pts = [(feat(e, p), float(v)) for e, row in pf.items() for p, v in row.items() if v is not None]
+    if len(pts) < 4:
+        return {e: dict(r) for e, r in pf.items()}, float("nan")
+    coef, r = _fit_table(pts)
+    return ({e: {p: round(sum(a * x for a, x in zip(coef, feat(e, p))), 4) for p in row}
+             for e, row in pf.items()}, round(r, 4))
+
+
+def smooth_summary(by_gpu: Mapping) -> dict:
+    """summary_by_gpu.json → 给规划器用的平滑版（同格式，加 ``smoothed`` 说明与残差）。"""
+    out = {}
+    for g, v in by_gpu.items():
+        w = dict(v)
+        info: dict = {"method": "decode：每个 batch 拟合 a + b·E + c·C（非负；线性注意力无 c），batch 单调；"
+                                "prefill：a + d·E + b·P + c·P·E（非负）；固定开销取中位、不为负",
+                      "rms_ms": {}}
+        bt = v.get("decode_by_type") or {}
+        if bt:
+            mix = v.get("type_mix") or {"linear_attention": 0.75, "full_attention": 0.25}
+            sd, sp = {}, {}
+            for t, tab in bt.items():
+                sd[t], info["rms_ms"][f"decode:{t}"] = smooth_decode(tab, ctx_dependent=(t == "full_attention"))
+            for t, tab in (v.get("prefill_by_type") or {}).items():
+                sp[t], info["rms_ms"][f"prefill:{t}"] = smooth_prefill(tab)
+            w["decode_by_type"], w["prefill_by_type"] = sd, sp
+            wl, wf = float(mix.get("linear_attention", 0.75)), float(mix.get("full_attention", 0.25))
+            lin, full = sd.get("linear_attention") or {}, sd.get("full_attention") or {}
+            w["decode"] = {e: {c: {b: round(wl * lin[e][c][b] + wf * full[e][c][b], 4) for b in lin[e][c]
+                                   if b in (full.get(e, {}).get(c) or {})} for c in lin[e]} for e in lin if e in full}
+            pl, pfu = sp.get("linear_attention") or {}, sp.get("full_attention") or {}
+            w["prefill"] = {e: {p: round(wl * pl[e][p] + wf * pfu[e][p], 4) for p in pl[e] if p in pfu.get(e, {})}
+                            for e in pl if e in pfu}
+        else:
+            w["decode"], info["rms_ms"]["decode"] = smooth_decode(v.get("decode") or {}, ctx_dependent=True)
+            w["prefill"], info["rms_ms"]["prefill"] = smooth_prefill(v.get("prefill") or {})
+        oh = v.get("decode_overhead_ms") or {}
+        w["decode_overhead_ms"] = {}
+        for e, by_c in oh.items():
+            bs = sorted({b for row in by_c.values() for b in row}, key=int)
+            med = {b: max(0.0, st.median([row[b] for row in by_c.values() if row.get(b) is not None]))
+                   for b in bs}
+            w["decode_overhead_ms"][e] = {c: {b: round(med[b], 3) for b in bs} for c in by_c}
+        if v.get("prefill_overhead_ms"):
+            w["prefill_overhead_ms"] = {e: {p: round(max(0.0, x), 3) for p, x in row.items()}
+                                        for e, row in v["prefill_overhead_ms"].items()}
+        w["ms_per_layer_raw"] = v.get("ms_per_layer")
+        w["ms_per_layer"] = ref_ms(w["decode"], ref_experts=int(v.get("ref_experts") or 128),
+                                   ref_batch=int(v.get("ref_batch") or 1), ref_context=v.get("ref_context") or "mean")
+        w["smoothed"] = info
+        out[g] = w
+    return out
+
+
+def cmd_smooth(a) -> int:
+    src = json.loads(Path(a.summary).read_text(encoding="utf-8"))
+    out = smooth_summary(src)
+    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    ref = min((v["ms_per_layer"] for v in out.values() if v.get("ms_per_layer")), default=None)
+    print("卡型        ms_per_layer（平滑 / 原始）   相对最快   拟合残差 RMS（ms）")
+    for g, v in out.items():
+        r = v["smoothed"]["rms_ms"]
+        rr = "，".join(f"{k}:{x}" for k, x in r.items() if not isinstance(x, dict))
+        rd = "，".join(f"{k}:" + "/".join(str(y) for y in x.values()) for k, x in r.items() if isinstance(x, dict))
+        print(f"  {g:<9} {v['ms_per_layer']:>7.3f} / {v.get('ms_per_layer_raw') or float('nan'):>7.3f}"
+              f"      ×{v['ms_per_layer'] / ref:.2f}    {rd}；{rr}")
+    print(f"已写 {a.out}")
+    return 0
+
+
 def resummarise(res: Mapping) -> dict:
     """一台的结果 JSON（带 runs）→ 用当前的 summarise 重算（新增的 prefill_overhead_ms 等字段补上）。"""
     if not res.get("runs"):
@@ -1248,6 +1389,9 @@ def main(argv: list[str] | None = None) -> int:
     sm.add_argument("--results", nargs="+", required=True, help="<out-dir>/N*.json")
     sm.add_argument("--out", required=True)
     sm.add_argument("--in-place", action="store_true", help="也把重算后的字段写回每台的 JSON")
+    so = sub.add_parser("smooth", help="summary_by_gpu.json → 给规划器用的平滑版（去掉单点抖动、保证单调）")
+    so.add_argument("--summary", required=True)
+    so.add_argument("--out", required=True)
     th = sub.add_parser("theory", help="实测表 → 按理论算力比例的同格式表（给 sim 做「理论算力」对照）")
     th.add_argument("--summary", required=True, help="cluster 写的 summary_by_gpu.json")
     th.add_argument("--ref", default="A30", help="基准卡：只用它的实测绝对值，其余卡按算力比例换算")
@@ -1264,6 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
 
     a = ap.parse_args(argv)
     return {"run": cmd_run, "cluster": cmd_cluster, "topo": cmd_topo, "theory": cmd_theory, "summary": cmd_summary,
+            "smooth": cmd_smooth,
             "front": fb.cmd_run,
             "front-cluster": fb.cmd_cluster, "front-occ": fb.cmd_occ}[a.cmd](a)
 

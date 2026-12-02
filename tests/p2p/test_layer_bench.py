@@ -410,3 +410,29 @@ def test_summarise_typed_recovers_per_type_time() -> None:
     assert agg["A30"]["decode_by_type"]["full_attention"]["512"]["1024"]["1"] == pytest.approx(1.1)
     again = LB.resummarise(res)                                              # 重算不丢、不重复
     assert again["decode_by_type"] == res["decode_by_type"]
+
+
+def test_smooth_summary_removes_noise_and_keeps_monotone() -> None:
+    import random
+    rnd = random.Random(0)
+    lin = {str(e): {str(c): {str(b): round(0.4 + 0.05 * b * e / 512 + rnd.uniform(-0.05, 0.05), 4)
+                             for b in (1, 2, 4, 8)} for c in (128, 1024, 2048)} for e in (64, 512)}
+    full = {str(e): {str(c): {str(b): round(0.3 + 0.1 * c / 1024 + 0.05 * b, 4) for b in (1, 2, 4, 8)}
+                     for c in (128, 1024, 2048)} for e in (64, 512)}
+    pf = {str(e): {str(p): 1.0 + 2.0 * p / 1024 * (1 + e / 512) for p in (128, 512, 2048)} for e in (64, 512)}
+    src = {"A30": {"decode_by_type": {"linear_attention": lin, "full_attention": full},
+                   "prefill_by_type": {"linear_attention": pf, "full_attention": pf},
+                   "type_mix": {"linear_attention": 0.75, "full_attention": 0.25},
+                   "decode_overhead_ms": {"512": {"128": {"1": 1.0, "8": -0.5}, "1024": {"1": 1.2, "8": 2.0}}},
+                   "prefill_overhead_ms": {"512": {"128": -3.0}}, "ref_experts": 512, "ref_batch": 1,
+                   "ms_per_layer": 0.5}}
+    out = LB.smooth_summary(src)["A30"]
+    sl = out["decode_by_type"]["linear_attention"]
+    assert sl["512"]["128"]["1"] == sl["512"]["2048"]["1"]                  # 线性注意力不随上下文变
+    assert all(sl["512"]["128"][str(b)] <= sl["512"]["128"][str(b2)] for b, b2 in ((1, 2), (2, 4), (4, 8)))
+    sf = out["decode_by_type"]["full_attention"]
+    assert sf["64"]["2048"]["1"] > sf["64"]["128"]["1"]                       # 全注意力随上下文涨
+    assert out["prefill_by_type"]["full_attention"]["512"]["2048"] == pytest.approx(pf["512"]["2048"], abs=1e-3)
+    assert out["decode"]["512"]["128"]["1"] == pytest.approx(0.75 * sl["512"]["128"]["1"] + 0.25 * sf["512"]["128"]["1"], abs=1e-3)
+    assert out["decode_overhead_ms"]["512"]["128"]["8"] >= 0 and out["prefill_overhead_ms"]["512"]["128"] == 0
+    assert out["ms_per_layer_raw"] == 0.5 and out["ms_per_layer"] > 0 and "smoothed" in out

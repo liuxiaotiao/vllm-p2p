@@ -7,6 +7,8 @@
         selector_body_L8_params.npz                Qwen3-30B：前 8 层 counts 份额（A4 识别服务）
         task_clf_glm47flash_L1L2_meanw.npz         GLM-4.7-Flash：第 1、2 层 meanw，整条 prompt
         task_clf_glm47flash_L1L2_meanw.features.json   ↑ 的特征口径（文件里没写层号与 token 口径）
+        task_clf_qwen3next_L1L2_meanw_mixed.npz    Qwen3-Next-80B：第 0、1 层 meanw，整条 prompt
+        task_clf_qwen3next_L1L2_meanw_mixed.features.json   ↑ 的特征口径（名字里的 L1L2 是 1-based）
 
 ``--lr-model`` 可以写完整路径，也可以只写 ``selector/`` 下的文件名（``.npz`` 可省）；不写就按
 stages.json 的模型族取默认。选择器旁边若有同名的 ``<名字>.features.json``，没给 ``--lr-features``
@@ -24,6 +26,7 @@ SELECTOR_DIR = Path(__file__).resolve().parents[2] / "selector"
 DEFAULTS = {
     "qwen3_moe": "selector_body_L2_cmw_params.npz",
     "glm4_moe_lite": "task_clf_glm47flash_L1L2_meanw.npz",
+    "qwen3_next": "task_clf_qwen3next_L1L2_meanw_mixed.npz",
 }
 
 

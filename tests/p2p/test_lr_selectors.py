@@ -27,3 +27,17 @@ def test_resolve_paths(tmp_path: Path) -> None:
         S.resolve("no_such_selector")
     with pytest.raises(FileNotFoundError, match="没有默认"):
         S.default_for("llama")
+
+
+def test_qwen3_next_default_and_layers() -> None:
+    """Qwen3-Next 的选择器：名字里的 L1L2 是 1-based，特征口径是 0-based 的第 0、1 层（没有稠密层）、整条 prompt。"""
+    import json
+
+    import numpy as np
+    p = S.default_for("qwen3_next")
+    assert p.name == "task_clf_qwen3next_L1L2_meanw_mixed.npz"
+    spec = json.loads(S.sidecar_features(p).read_text())
+    assert spec["layers"] == [0, 1] and spec["tokens"] == "all" and spec["stats"] == ["mean_weight"]
+    z = np.load(p)
+    assert z["W"].shape == (4, 2 * 512) and int(z["n_experts"]) == 512 and int(z["n_layers"]) == 2
+    assert str(z["feature_mode"]) == "meanw" and {"gsm8k", "mbpp"} <= set(z["tasks"].tolist())
